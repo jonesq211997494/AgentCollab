@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.89"
 description = "本机 AI agent token 用量监控：采集核心、命令行，以及给 AgentCollab 用的桥接模式"
 publish = false
+license = "MIT"
 
 # 来自 TokenPulse 1.0.0（src-tauri），去掉了 Tauri 桌面外壳：
 # 窗口、托盘、通知、开机自启改由 AgentCollab（Electron）负责，双方经 `tokenpulse bridge` 通信，见 src/bridge。
