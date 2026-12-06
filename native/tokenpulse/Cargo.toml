@@ -1,0 +1,50 @@
+[package]
+name = "tokenpulse"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "本机 AI agent token 用量监控：采集核心、命令行，以及给 AgentCollab 用的桥接模式"
+publish = false
+
+# 来自 TokenPulse 1.0.0（src-tauri），去掉了 Tauri 桌面外壳：
+# 窗口、托盘、通知、开机自启改由 AgentCollab（Electron）负责，双方经 `tokenpulse bridge` 通信，见 src/bridge。
+
+[features]
+default = ["float"]
+# 悬浮窗（Linux 上的 GTK3 小进程）。不需要时可以去掉：cargo build --no-default-features
+float = ["dep:gtk"]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+memchr = "2"
+notify = "8"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 本地服务（M3）：OTLP 接收、本地 API、API 代理
+bytes = "1"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# 代理转发：系统的 OpenSSL（不另带一套 TLS），读 HTTPS_PROXY 等环境变量
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "system-proxy"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+
+# 悬浮窗（单独的小进程，直接用 GTK3）
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+# 去掉调试符号：可执行文件小一半左右
+strip = true

@@ -1,0 +1,129 @@
+# 打安装包的配置（electron-builder）。用法见 docs/发布与更新.md：
+#   npm run dist:linux   → release/ 里的 .AppImage、.deb 和 latest-linux.yml
+#   npm run dist:win     → release/ 里的 Setup .exe 和 latest.yml（最好在 Windows 上打，见 scripts/dist-windows.bat）
+appId: local.agentcollab.AgentCollab
+productName: AgentCollab
+copyright: Copyright © 2026 AgentCollab
+
+directories:
+  output: release
+  buildResources: build
+
+# 只带编译好的代码；生产依赖（cross-spawn、node-pty）electron-builder 会自己加。
+# 注意：平台下面写了 files 就会整个替换这里的，所以 linux、win 下各写一份完整的（差别只在 node-pty 用哪份原生模块）
+files:
+  - out/**/*
+  - package.json
+  - "!**/*.map"
+  - "!node_modules/node-addon-api/**"
+  - "!node_modules/node-pty/{src,deps,third_party,scripts,typings}/**"
+  - "!node_modules/node-pty/**/*.{pdb,cc,h,gyp,gypi,md}"
+  - "!node_modules/node-pty/build/{Makefile,config.gypi,*.mk}"
+  - "!node_modules/node-pty/build/Release/{obj.target,.deps}/**"
+  - "!node_modules/node-pty/prebuilds/darwin-*/**"
+  - "!node_modules/node-pty/prebuilds/win32-arm64/**"
+# 原生模块要放在 asar 外面才能加载
+asarUnpack:
+  - "**/node_modules/node-pty/**"
+# 原生模块已经准备好了（Linux：npm run build:pty；Windows：node-pty 自带的预编译），不要再重编
+npmRebuild: false
+# Linux：修正从共享文件夹复制出来的文件权限（见 scripts/after-pack.cjs）
+afterPack: scripts/after-pack.cjs
+
+# 界面图标（托盘、通知用）；用量监控的核心程序按平台分别放（resources/bin/<平台>-<架构>/）
+extraResources:
+  - from: resources
+    to: resources
+    filter:
+      - icon.png
+      - icon.svg
+
+# 更新文件放在哪里：发布时在 package.json 的 agentcollab.updateUrl 填地址（软件里也能改）。
+# 这里的地址只是让 electron-builder 生成 latest*.yml，不会上传任何东西（软件实际用的是 package.json 里的地址）。
+publish:
+  - provider: generic
+    url: https://github.com/jonesq211997494/AgentCollab/releases/latest/download/
+
+linux:
+  target:
+    - AppImage
+    - deb
+  executableName: agentcollab
+  icon: resources/icon.png
+  category: Development
+  synopsis: 多 Agent 协同
+  description: 让 Claude Code、Codex CLI、Gemini CLI 按不同协作模式一起工作
+  maintainer: AgentCollab
+  vendor: AgentCollab
+  desktop:
+    entry:
+      StartupWMClass: AgentCollab
+  extraResources:
+    - from: resources/bin/linux-x64
+      to: resources/bin/linux-x64
+  files:
+    - out/**/*
+    - package.json
+    - "!**/*.map"
+    - "!node_modules/node-addon-api/**"
+    - "!node_modules/node-pty/{src,deps,third_party,scripts,typings}/**"
+    - "!node_modules/node-pty/**/*.{pdb,cc,h,gyp,gypi,md}"
+    - "!node_modules/node-pty/build/{Makefile,config.gypi,*.mk}"
+    - "!node_modules/node-pty/build/Release/{obj.target,.deps}/**"
+    - "!node_modules/node-pty/prebuilds/darwin-*/**"
+    - "!node_modules/node-pty/prebuilds/win32-arm64/**"
+    - "!node_modules/node-pty/prebuilds/win32-*/**"
+
+appImage:
+  artifactName: AgentCollab-${version}-x86_64.AppImage
+
+deb:
+  artifactName: agentcollab_${version}_amd64.deb
+  # 用量监控核心程序用到系统的 GTK3 和 OpenSSL
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
+    - libssl3 | libssl3t64
+
+win:
+  target:
+    - target: nsis
+      arch: x64
+  icon: resources/icon.png
+  executableName: AgentCollab
+  extraResources:
+    - from: resources/bin/win32-x64
+      to: resources/bin/win32-x64
+  files:
+    - out/**/*
+    - package.json
+    - "!**/*.map"
+    - "!node_modules/node-addon-api/**"
+    - "!node_modules/node-pty/{src,deps,third_party,scripts,typings}/**"
+    - "!node_modules/node-pty/**/*.{pdb,cc,h,gyp,gypi,md}"
+    - "!node_modules/node-pty/build/{Makefile,config.gypi,*.mk}"
+    - "!node_modules/node-pty/build/Release/{obj.target,.deps}/**"
+    - "!node_modules/node-pty/prebuilds/darwin-*/**"
+    - "!node_modules/node-pty/prebuilds/win32-arm64/**"
+    - "!node_modules/node-pty/build/**"
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AgentCollab
+  artifactName: AgentCollab-Setup-${version}.exe
+  language: "2052"
+  installerLanguages:
+    - zh_CN
+  multiLanguageInstaller: false
+  deleteAppDataOnUninstall: false

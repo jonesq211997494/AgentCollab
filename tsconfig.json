@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "paths": {
+      "electron-updater": ["./node_modules/electron-updater", "./.build-tools/node_modules/electron-updater"]
+    }
+  },
+  "include": ["src/**/*", "tests/**/*", "scripts/**/*.ts", "electron.vite.config.ts", "vitest.config.mts"]
+}

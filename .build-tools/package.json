@@ -1,0 +1,9 @@
+{
+  "name": "agentcollab-build-tools",
+  "private": true,
+  "description": "打包工具（electron-builder）单独装在这里，不动项目的 node_modules（见 scripts/dist.mjs）",
+  "dependencies": {
+    "electron-builder": "^26.18.0",
+    "electron-updater": "^6.8.11"
+  }
+}

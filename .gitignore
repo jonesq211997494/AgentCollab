@@ -1,0 +1,34 @@
+# 依赖和编译产物
+node_modules/
+out/
+dist/
+release/
+.vite/
+native/tokenpulse/target/
+
+# 打包工具（单独装在 .build-tools/，见 scripts/dist.mjs）：只留说明用的 package.json
+.build-tools/*
+!.build-tools/package.json
+
+# 编译出来的用量监控核心程序（npm run build:monitor 生成；Windows 版放在 GitHub Release 里）
+resources/bin/
+
+# 本机的编辑器、助手配置
+.claude/
+.idea
+.vscode
+.mcp.json
+
+# 运行环境留下的空文件
+.bash_profile
+.bashrc
+.profile
+.zprofile
+.zshrc
+.gitconfig
+.gitmodules
+.ripgreprc
+
+*.log
+.DS_Store
+Thumbs.db

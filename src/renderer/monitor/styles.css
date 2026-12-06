@@ -1,0 +1,579 @@
+/* 只扫描这个目录找用到的类名（不扫整个项目：node_modules、Rust 的构建目录都很大）。
+   Tailwind 只用在用量监控页，AgentCollab 主界面的样式不受影响。 */
+@import "tailwindcss" source(none);
+@source "./";
+
+/* ── 设计令牌（与原型"石墨控制台"一致）。深色为默认，浅色覆盖同名变量 ── */
+:root {
+  --bg: #131519;
+  --panel: #1a1d22;
+  --panel2: #262a31;
+  --side: #1f2228; /* 侧栏底色，和主界面的 --panel-2 一样 */
+  --line: #2b3038;
+  --line2: #3a404a;
+  --text: #e5e7eb;
+  --text2: #c3c8d0;
+  --text3: #8f97a3;
+  --accent: #8484f4;
+  --accentBg: #5b5bd6;
+  --wash: rgba(132, 132, 244, 0.16);
+  --grid: #262a31;
+  --axis: #3a404a;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --pop: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --scrim: rgba(5, 7, 10, 0.55);
+  --good: #3ec27a;
+  --warn: #fab219;
+  --serious: #ec835a;
+  --crit: #ef6b6b;
+  --warnTrack: rgba(250, 178, 25, 0.16);
+  /* agent 分类色：a1 Claude Code · a2 Codex · a3 Gemini · a4 OpenCode · a5 API 代理（OpenTelemetry 用中性色） */
+  --a1: #d95926;
+  --a2: #199e70;
+  --a3: #c98500;
+  --a4: #d55181;
+  --a5: #008300;
+  /* token 构成（同一色相的深浅）：t1 缓存读取 · t2 输入 · t3 缓存写入 · t4 输出 */
+  --t1: #3c3caf;
+  --t2: #5b5bd6;
+  --t3: #8484f4;
+  --t4: #b9b9fa;
+  /* 和主界面的 --font 一样（docs/设计规范.md） */
+  --ff-ui: "Inter Variable", Inter, "Noto Sans SC Variable", -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+    "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "HarmonyOS Sans SC", system-ui, sans-serif;
+  --ff-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, Menlo, Consolas,
+    "Noto Sans SC Variable", "Noto Sans Mono CJK SC", "Droid Sans Fallback", monospace;
+  --ff-display: var(--ff-ui);
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --panel2: #eef0f4;
+  --side: #f8f9fb;
+  --line: #e3e6eb;
+  --line2: #cfd4dc;
+  --text: #1c2027;
+  --text2: #444b57;
+  --text3: #6c7380;
+  --accent: #5b5bd6;
+  --accentBg: #5b5bd6;
+  --wash: rgba(91, 91, 214, 0.1);
+  --grid: #edeff2;
+  --axis: #c6ccd5;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 1px 3px rgba(16, 24, 40, 0.05);
+  --pop: 0 12px 32px rgba(16, 24, 40, 0.14), 0 2px 6px rgba(16, 24, 40, 0.06);
+  --scrim: rgba(18, 21, 27, 0.32);
+  --good: #1a9d55;
+  --crit: #d33b3b;
+  --warnTrack: rgba(250, 178, 25, 0.22);
+  --a1: #eb6834;
+  --a2: #1baf7a;
+  --a3: #eda100;
+  --a4: #e87ba4;
+  --a5: #008300;
+  --t1: #b4b4f3;
+  --t2: #8a8aea;
+  --t3: #5b5bd6;
+  --t4: #3c3caf;
+  color-scheme: light;
+}
+
+@theme inline {
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 6px;
+  --radius-xl: 10px;
+  --radius-2xl: 14px;
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-panel2: var(--panel2);
+  --color-line: var(--line);
+  --color-line2: var(--line2);
+  --color-fg: var(--text);
+  --color-fg2: var(--text2);
+  --color-fg3: var(--text3);
+  --color-accent: var(--accent);
+  --color-accent-bg: var(--accentBg);
+  --color-wash: var(--wash);
+  --color-good: var(--good);
+  --color-warn: var(--warn);
+  --color-serious: var(--serious);
+  --color-crit: var(--crit);
+  --font-sans: var(--ff-ui);
+  --font-mono: var(--ff-mono);
+  --font-display: var(--ff-display);
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--ff-ui);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+#root {
+  height: 100vh;
+}
+
+::selection {
+  background: var(--wash);
+}
+
+/* 放在 base 层：输入框等组件用强调色边框代替外描边，组件层的 outline: none 才能盖过它 */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* 细滚动条，跟随主题 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line2) transparent;
+}
+
+/* ── 组件 ── */
+@layer components {
+  .card {
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tp-nav {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 36px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text2);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+  .tp-nav:hover {
+    background: var(--panel2);
+    color: var(--text);
+  }
+  .tp-nav[aria-current="page"] {
+    background: var(--wash);
+    color: var(--text);
+  }
+  .tp-nav[aria-current="page"] svg {
+    color: var(--accent);
+  }
+
+  .tp-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .tp-btn:hover {
+    background: var(--panel2);
+    border-color: var(--line2);
+  }
+  .tp-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .tp-btn.icon {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+  .tp-btn.sm {
+    height: 28px;
+    font-size: 12px;
+  }
+
+  .tp-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text2);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .tp-chip:hover {
+    border-color: var(--line2);
+    color: var(--text);
+  }
+  .tp-chip[aria-pressed="true"] {
+    background: var(--wash);
+    border-color: var(--accent);
+    color: var(--text);
+  }
+
+  .tp-seg {
+    display: inline-flex;
+    padding: 3px;
+    gap: 2px;
+    border-radius: 6px;
+    background: var(--panel2);
+    border: 1px solid var(--line);
+  }
+  .tp-seg button {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text2);
+    font: inherit;
+    font-size: 13px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .tp-seg.sm button {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .tp-seg button:hover {
+    color: var(--text);
+  }
+  .tp-seg button[aria-pressed="true"] {
+    background: var(--panel);
+    color: var(--text);
+    box-shadow: 0 0 0 1px var(--line2);
+  }
+
+  .tp-row {
+    width: 100%;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .tp-row:hover {
+    background: var(--panel2);
+  }
+  .tp-row[aria-pressed="true"] {
+    background: var(--wash);
+  }
+
+  .tp-sort {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text3);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .tp-sort:hover,
+  .tp-sort[aria-pressed="true"] {
+    color: var(--text);
+  }
+
+  .tp-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 12px 0 34px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    outline: none;
+  }
+  .tp-input:focus {
+    border-color: var(--accent);
+  }
+  .tp-input::placeholder {
+    color: var(--text3);
+  }
+
+  .tp-cmd {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 40px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .tp-cmd[aria-selected="true"],
+  .tp-cmd:hover {
+    background: var(--panel2);
+  }
+
+  .kbd {
+    font-family: var(--ff-mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--line2);
+    background: var(--panel2);
+    color: var(--text3);
+  }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .tag.solid {
+    background: var(--panel2);
+    color: var(--text2);
+  }
+  .tag.outline {
+    border: 1px solid var(--line);
+    color: var(--text3);
+  }
+
+  .tp-btn.primary {
+    background: var(--accentBg);
+    border-color: transparent;
+    color: #fff;
+  }
+  .tp-btn.primary:hover {
+    filter: brightness(1.08);
+  }
+  .tp-btn.ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text2);
+  }
+  .tp-btn.ghost:hover {
+    background: var(--panel2);
+    color: var(--text);
+  }
+
+  /* 表单控件：数字、下拉 */
+  .tp-field {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    outline: none;
+  }
+  /* 聚焦时边框变成强调色，不再叠加全局的外描边 */
+  .tp-field:focus,
+  .tp-field:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+  }
+  .tp-money input:focus-visible {
+    outline: none;
+  }
+  .tp-field::placeholder {
+    color: var(--text3);
+  }
+  select.tp-field {
+    appearance: none;
+    padding-right: 28px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23858c99' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 9px center;
+    cursor: pointer;
+  }
+  /* 带货币符号前缀的金额输入框 */
+  .tp-money {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text3);
+    font-size: 13px;
+  }
+  .tp-money:focus-within {
+    border-color: var(--accent);
+  }
+  .tp-money span {
+    padding: 0 0 0 10px;
+  }
+  .tp-money input {
+    width: 96px;
+    height: 100%;
+    padding: 0 10px 0 4px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+  }
+
+  .tp-switch {
+    position: relative;
+    flex: none;
+    width: 36px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 99px;
+    background: var(--line2);
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .tp-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    transition: transform 0.15s;
+  }
+  .tp-switch[aria-checked="true"] {
+    background: var(--accentBg);
+  }
+  .tp-switch[aria-checked="true"]::after {
+    transform: translateX(16px);
+  }
+  .tp-switch:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .bar-track {
+    display: block;
+    border-radius: 99px;
+    background: var(--panel2);
+    overflow: hidden;
+  }
+  .bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: 99px;
+    transition: width 0.6s ease;
+  }
+}
+
+/* ── 动效（尊重"减少动态效果"设置） ── */
+@keyframes tp-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(12, 163, 12, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(12, 163, 12, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(12, 163, 12, 0);
+  }
+}
+/* 只播一次：无限循环的动画在没有 GPU 的机器上（例如虚拟机）会让界面进程一直重绘、占满一个核。
+   采集状态的圆点在每次有新请求时重新挂载，借此"跳"一下，兼作心跳 */
+.live-dot {
+  animation: tp-pulse 1.2s ease-out;
+}
+
+@keyframes tp-new {
+  from {
+    background: var(--wash);
+  }
+  to {
+    background: transparent;
+  }
+}
+.row-new {
+  animation: tp-new 1.8s ease-out;
+}
+
+@keyframes tp-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.fade-in {
+  animation: tp-fade-in 0.25s ease-out;
+}
+
+@keyframes tp-shimmer {
+  from {
+    background-position: -200px 0;
+  }
+  to {
+    background-position: calc(200px + 100%) 0;
+  }
+}
+.skeleton {
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--panel2) 0, var(--line) 50%, var(--panel2) 100%);
+  background-size: 200px 100%;
+  background-repeat: no-repeat;
+  background-color: var(--panel2);
+  animation: tp-shimmer 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot,
+  .row-new,
+  .fade-in,
+  .skeleton {
+    animation: none;
+  }
+  .bar-fill {
+    transition: none;
+  }
+}
