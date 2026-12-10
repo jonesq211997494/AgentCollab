@@ -7,6 +7,7 @@ import { folderName } from '../../../shared/memory';
 import { SKILL_LEVELS, STAFF_LIMITS, focusOf, nextLevel, skillLevel, topSkills } from '../../../shared/staff';
 import type { AgentId, Employee, EmployeeSkill, KnowledgeNote } from '../../../shared/types';
 import { cleanError } from '../api';
+import { wbHireTeamPreset } from '../workbenchApi';
 import {
   addToGroup,
   addedAgentIds,
@@ -161,6 +162,18 @@ function StaffEmpty() {
       setHiring(false);
     }
   };
+  const starterResearch = async () => {
+    setHiring(true);
+    try {
+      const added = await wbHireTeamPreset('research');
+      if (added[0]?.id) selectEmployee(added[0].id);
+      toast(`招好了科研写作小队：${added.map((x) => x.name).join('、')}`, 'success', { detail: '审稿人适合绑定只读评审节点（如 Cage-Claude）' });
+    } catch (err) {
+      toast(`招聘失败：${cleanError(err)}`, 'error');
+    } finally {
+      setHiring(false);
+    }
+  };
   return (
     <div className="page empty-page">
       <EmptyState
@@ -175,7 +188,11 @@ function StaffEmpty() {
             </button>
             <button className="btn" onClick={() => void starter()} disabled={hiring}>
               {hiring ? <Spinner size={14} /> : <UsersRound size={15} />}
-              一键招聘三位
+              招聘研发小队
+            </button>
+            <button className="btn" onClick={() => void starterResearch()} disabled={hiring}>
+              {hiring ? <Spinner size={14} /> : <GraduationCap size={15} />}
+              招聘科研写作小队
             </button>
           </>
         }

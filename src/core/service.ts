@@ -1,9 +1,41 @@
 // 应用服务：管理协作运行的生命周期、事件流、持久化与 agent 检测。
 // Electron 主进程和网页调试服务器共用这一层；界面通过 CollabApi 调用它，并订阅 'push' 消息。
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { stat } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import {
+  DEFAULT_BUDGET_POLICY,
+  TEAM_PRESETS,
+  type AttachmentUpload,
+  type AutomationJob,
+  type AutomationJobInput,
+  type AutomationReviewStatus,
+  type AutomationRunRecord,
+  type BudgetStatus,
+  type CageNodeStatus,
+  type CheckpointRecord,
+  type DocSearchResult,
+  type ExportReportResult,
+  type ExtractedArtifact,
+  type GitDeliveryResult,
+  type InboxItem,
+  type PreviewUrlHint,
+  type RemoteServerConfig,
+  type RemoteServerStatus,
+  type SavedAttachment,
+  type SlashPromptTemplate,
+  type SummaryHandoffResult,
+  type TeamPresetId,
+  type WeComBotConfigPatch,
+  type WeComBotStatus,
+  type WorkbenchGroupMeta,
+  type WorkspaceDiffResult,
+  type WorkspaceFileItem,
+  type WorkspaceRule,
+} from '../shared/workbench';
 import {
   BUILTIN_AGENTS,
   NATIVE_API_FIELDS,
@@ -50,6 +82,7 @@ import {
   type PlannerConfig,
   type SupervisorConfig,
   type GroupStyle,
+  type MessageSource,
   type GroupSummary,
   type KnowledgeInput,
   type Lesson,
@@ -80,7 +113,7 @@ import { RunContext, type AccountHooks } from './engine/context';
 import { mergeDelta } from './engine/events';
 import { findNpm, getAgentEnv, npmGlobalDirs, resetAgentEnvCache } from './env';
 import { inspectRepo } from './git';
-import { GroupRuntime, type GroupHost } from './group/runtime';
+import { GroupRuntime, type GroupHost, type GroupPolicies } from './group/runtime';
 import { CeoRuntime, type CeoHost, type CeoSnapshot, type CeoTeamInput, type CeoTeamView } from './ceo';
 import { LessonStore, TaskMemory } from './memory';
 import { EmployeeStore } from './staff';
@@ -93,6 +126,19 @@ import { runProcess, which } from './process';
 import { SecretStore, plainBox, redactDeep, redactText, type SecretBox } from './secrets';
 import { CeoStore, GroupStore, RunStore, loadSettings, saveSettings, type GroupRecord } from './store';
 import { CancelledError, errorMessage, newId, sleep, tailLines } from './util';
+import { CheckpointManager } from './diff';
+import { listWorkspaceFiles, loadSlashPrompts, saveAttachment } from './workspace/files';
+import { buildSummaryHandoff, exportGroupReport } from './export';
+import { deleteWorkspaceRule, formatRulesForPrompt, loadWorkspaceRules, saveWorkspaceRule } from './rules';
+import { evaluateBudget, groupUsage, normalizeBudgetPolicy, normalizeGuardrailPolicy, WorkbenchPolicyStore } from './budget';
+import { extractArtifactsFromEvents, saveArtifactToFile } from './artifacts';
+import { detectCageStatus } from './cage/status';
+import { LocalDocIndex } from './search/docs';
+import { AutomationManager, type AutomationExecContext } from './automation';
+import { RemoteControlServer } from './remote/server';
+import { openInApp, type ExternalApp } from './launch';
+import { WeComBridge } from './wecom/bridge';
+import { collectInboxItems } from './inbox';
 
 interface ActiveRun {
   summary: RunSummary;
@@ -127,6 +173,8 @@ export interface ServiceOptions {
   cliHome?: string;
   /** 「用 Claude 桌面端授权」：认出桌面端、交给它打开授权页（桌面版、网页版传；不传就没有这种登录方式） */
   claudeDesktop?: ClaudeDesktopHost;
+  /** 远程控制面服务静态前端目录（Electron 打包后指向 out/renderer） */
+  staticDir?: string;
 }
 
 /** 登录最多等这么久（在浏览器里慢慢操作也够用） */
@@ -140,6 +188,53 @@ const MEMBER_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const RESERVED_IDS = new Set(['reporter', 'coordinator', 'planner', 'supervisor', 'recorder', 'chooser', 'user', 'system', 'ceo']);
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
 const sameName = (a: string, b: string) => oneLine(a).toLowerCase() === oneLine(b).toLowerCase();
+
+function tcpPortOpen(host: string, port: number, timeoutMs = 250): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false);
+  return new Promise((resolvePromise) => {
+    const socket = createConnection({ host, port });
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolvePromise(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once('error', () => finish(false)).once('connect', () => finish(true));
+  });
+}
+
+async function openExternalUrlSafe(url: string): Promise<{ ok: boolean; error?: string }> {
+  if (process.versions.electron) {
+    try {
+      const mod = await import('electron');
+      const electronShell =
+        mod?.shell ?? (mod as unknown as { default?: { shell?: { openExternal?: (u: string) => Promise<void> } } })?.default?.shell;
+      if (electronShell && typeof electronShell.openExternal === 'function') {
+        await electronShell.openExternal(url);
+        return { ok: true };
+      }
+    } catch (e) {
+      return { ok: false, error: errorMessage(e) };
+    }
+  }
+  if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+    return { ok: true };
+  }
+  try {
+    const [cmd, args] =
+      process.platform === 'win32'
+        ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
+        : process.platform === 'darwin'
+          ? ['open', [url]]
+          : ['xdg-open', [url]];
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => undefined);
+    child.unref();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: errorMessage(e) };
+  }
+}
 
 /** 按选项定义整理：数字限制在范围内，没填的用默认值 */
 function normalizeOptions(defs: OptionDef[], input: unknown): Record<string, unknown> {
@@ -218,6 +313,14 @@ export class AppService extends EventEmitter implements CollabApi {
   private readonly accounts: AccountManager;
   /** 给运行上下文用的账号接口 */
   private readonly accountHooks: AccountHooks;
+  /** V1/V2/V3 通用工作台子系统 */
+  private readonly checkpoints: CheckpointManager;
+  private readonly wbPolicies: WorkbenchPolicyStore;
+  private readonly docIndex: LocalDocIndex;
+  private readonly automations: AutomationManager;
+  private readonly remoteServer: RemoteControlServer;
+  private readonly wecomBridge: WeComBridge;
+  private shuttingDown = false;
   private ready?: Promise<void>;
 
   constructor(o: ServiceOptions) {
@@ -261,6 +364,7 @@ export class AppService extends EventEmitter implements CollabApi {
       prepareResume: (agent, sessionId, cwd, style) => this.accounts.prepareResume(agent, sessionId, cwd, style),
     };
     this.groupHost = {
+      policies: (groupId) => this.groupPolicies(groupId),
       settings: () => this.settings,
       drivers: () => this.currentDrivers(),
       agentEnv: (ids) => this.agentEnvFor(ids),
@@ -316,7 +420,7 @@ export class AppService extends EventEmitter implements CollabApi {
         },
         assign: async (groupId, task, style, from) => {
           const rt = await this.group(groupId);
-          const msgId = rt.send(task, [], style, from);
+          const msgId = await this.dispatchGroup(rt, task, { style, from });
           return { msgId, trace: rt.trace(msgId) };
         },
         trace: async (groupId, msgIds) => {
@@ -344,6 +448,49 @@ export class AppService extends EventEmitter implements CollabApi {
       flushMs: this.flushMs,
       ...(o.cliHome ? { home: o.cliHome } : {}),
     });
+    this.checkpoints = new CheckpointManager(o.dataDir);
+    this.wbPolicies = new WorkbenchPolicyStore(o.dataDir);
+    this.docIndex = new LocalDocIndex();
+    this.automations = new AutomationManager(o.dataDir, {
+      // 跑的时候按项目组现在的文件夹来（建巡检后改过文件夹也不会跑错地方）
+      resolveCwd: async (job) => {
+        if (job.targetKind !== 'group') return undefined;
+        if (!job.targetId) throw new Error('这个巡检没有指定项目组');
+        const rt = await this.loadGroup(job.targetId);
+        if (!rt) throw new Error('目标项目组已经被删除了，请修改或删除这个巡检');
+        return rt.config.cwd;
+      },
+      execute: (job, workdir, ctx) => this.runAutomation(job, workdir, ctx),
+      onChange: () => this.push({ kind: 'automations' }),
+    });
+    this.wecomBridge = new WeComBridge(o.dataDir, {
+      listGroups: () => this.listGroups(),
+      getGroup: id => this.getGroup(id),
+      nameOf: id => this.nameOf(id),
+      sendGroupMessage: (id, text, mentions) => this.sendGroupMessage(id, text, mentions),
+      cancelGroupTask: id => this.cancelGroupTask(id),
+      answerGroup: (id, askId, choice, note) => this.answerGroup(id, askId, choice, note),
+      requestGroupReport: id => this.requestGroupReport(id),
+      getCageStatus: cwd => this.wbGetCageStatus(cwd, true),
+      subscribePush: fn => {
+        this.on('push', fn);
+        return () => this.off('push', fn);
+      },
+      onStatusChange: status => this.push({ kind: 'wecomStatus', status }),
+    });
+    this.remoteServer = new RemoteControlServer({
+      dataDir: o.dataDir,
+      staticDir: o.staticDir,
+      apiHandler: async (method, args) => {
+        const fn = this[method as keyof CollabApi] as (...a: unknown[]) => Promise<unknown>;
+        if (typeof fn !== 'function') throw new Error(`未知的方法：${method}`);
+        return fn.apply(this, args);
+      },
+      subscribePush: (fn) => {
+        this.on('push', fn);
+        return () => this.off('push', fn);
+      },
+    });
   }
 
   /** 加载设置；把上次应用退出时还在运行的记录（和项目组里的任务）标记为「已中断」 */
@@ -369,6 +516,12 @@ export class AppService extends EventEmitter implements CollabApi {
       // 上次关掉时交给项目组、还没做完的任务：记下结果（不再处理）
       await this.ceo.reconcileAll().catch((e) => console.error('[ceo] 核对交下去的任务失败', e));
       await this.cli.init();
+      this.automations.startScheduler(60_000);
+      if (this.remoteServer.getConfig().enabled) {
+        await this.remoteServer.start().catch((e) => console.error('[remote] 自动启动远程控制面失败', e));
+      }
+      const wecom = this.wecomBridge.getStatus();
+      if (!this.shuttingDown && wecom.enabled && wecom.botId && wecom.hasSecret) this.wecomBridge.start();
     })();
     return this.ready;
   }
@@ -1395,12 +1548,18 @@ export class AppService extends EventEmitter implements CollabApi {
 
   /** 退出应用前停止所有运行（最多等待几秒）；CLI 窗口存下屏幕再结束 */
   async shutdown(timeoutMs = 5000): Promise<void> {
+    this.shuttingDown = true;
+    this.wecomBridge.dispose();
     this.cancelLogins();
+    this.automations.dispose();
     const runs = [...this.active.values()];
     for (const r of runs) r.controller.abort();
     const groups = [...this.groups.values()].map((g) => g.shutdown());
     const ceo = this.ceo?.shutdown();
-    await Promise.race([Promise.all([...runs.map((r) => r.done), ...groups, ceo, this.cli.shutdown(timeoutMs)]), sleep(timeoutMs)]);
+    await Promise.race([
+      Promise.all([...runs.map((r) => r.done), ...groups, ceo, this.cli.shutdown(timeoutMs), this.remoteServer.stop().catch(() => undefined)]),
+      sleep(timeoutMs),
+    ]);
     await this.lessons.flush().catch(() => undefined);
     await this.staff.flush().catch(() => undefined);
   }
@@ -1805,12 +1964,14 @@ export class AppService extends EventEmitter implements CollabApi {
       this.settings = { ...this.settings, lastCwd: cfg.cwd };
       saveSettings(this.dataDir, this.settings).catch(() => undefined);
     }
+    this.wecomBridge.onGroupChanged('created', id);
     return id;
   }
 
   async updateGroup(groupId: string, config: GroupConfig): Promise<GroupSummary> {
     const rt = await this.group(groupId);
     await rt.updateConfig(await this.normalizeGroup(config));
+    this.wecomBridge.onGroupChanged('updated', groupId);
     return rt.summary();
   }
 
@@ -1818,15 +1979,104 @@ export class AppService extends EventEmitter implements CollabApi {
     await this.init();
     const rt = this.groups.get(groupId) ?? (await this.groupLoads.get(groupId));
     this.groups.delete(groupId);
+    this.wbPolicies.delete(groupId);
     await rt?.dispose();
     await this.groupStore.remove(groupId);
+    this.wecomBridge.onGroupChanged('deleted', groupId);
     this.push({ kind: 'groupDeleted', groupId });
   }
 
   /** style：这条消息（交给全组的任务）用哪种协同方式；不给就按项目组的设置 */
   async sendGroupMessage(groupId: string, text: string, mentions?: string[], style?: GroupStyle): Promise<void> {
     const rt = await this.group(groupId);
-    rt.send(text, mentions, style);
+    await this.dispatchGroup(rt, text, { mentions, style });
+  }
+
+  /**
+   * 往项目组里交一条消息（你发的、CEO 交下来的、定时巡检到点交下来的都走这里）：
+   * 开了预算熔断、已经超了就不交；匹配到的目录规则随消息交给 agent（不显示在你的消息里）。返回消息编号
+   */
+  private async dispatchGroup(
+    rt: GroupRuntime,
+    text: string,
+    o: { mentions?: string[]; style?: GroupStyle; from?: MessageSource; cwd?: string } = {},
+  ): Promise<string> {
+    await this.assertBudget(rt.id);
+    const t = String(text ?? '');
+    let context: string | undefined;
+    let rules: string[] = [];
+    try {
+      const refs = [...t.matchAll(/(?:^|\s)#([^\s#]+)/g)].map((m) => m[1]);
+      const matched = (await loadWorkspaceRules(rt.config.cwd, refs)).filter((r) => r.matched && r.body);
+      const block = matched.length ? formatRulesForPrompt(matched, 3000) : '';
+      if (block) {
+        context = block;
+        rules = matched.map((r) => r.name);
+      }
+    } catch {
+      /* 规则读不出来就不带 */
+    }
+    return rt.send(t, o.mentions ?? [], o.style, o.from, { ...(context ? { context, rules } : {}), ...(o.cwd ? { cwd: o.cwd } : {}) });
+  }
+
+  /** 开了预算熔断、已经用到上限：不再开始新任务 */
+  private async assertBudget(groupId: string): Promise<void> {
+    const meta = this.wbPolicies.get(groupId);
+    if (!meta.budget?.enabled || !meta.budget.pauseOnExceed) return;
+    const b = await this.wbGetBudgetStatus(groupId);
+    if (b.state !== 'exceeded') return;
+    const why = (b.message ?? '已经用到预算上限了').replace(/[。.\s]+$/, '');
+    throw new Error(`${why}。请在项目组顶栏的「治理与规则」（盾牌图标）里调高上限，或者关掉「到了上限就停下来」再继续。`);
+  }
+
+  /**
+   * 定时巡检到点：交给项目组（开了 worktree 隔离就在巡检自己的 worktree 里做）或 CEO，等它做完，
+   * 结果写进巡检记录。目标没了、做失败了、被停止了都算这次巡检失败
+   */
+  private async runAutomation(job: AutomationJob, workdir: string, ctx: AutomationExecContext): Promise<{ summary: string }> {
+    await this.init();
+    const text = `[定时巡检 · ${job.name}]\n${job.prompt}`;
+    const word: Record<string, string> = { failed: '失败了', cancelled: '被停止了', interrupted: '被中断了' };
+    const tick = () => sleep(1000, ctx.signal).catch(() => {
+      throw new Error('巡检被停止了');
+    });
+    if (job.targetKind === 'ceo') {
+      const ceo = this.ceo;
+      if (!ceo?.config) throw new Error('还没有任命 CEO，没法交给 CEO 巡检');
+      ctx.onTarget?.(`CEO（${ceo.config.name}）`);
+      const msgId = ceo.send(text);
+      for (;;) {
+        const t = ceo.traceMessage(msgId);
+        if (t.state === 'gone') throw new Error('CEO 没有收到这次巡检');
+        if (t.state === 'ended') {
+          if (t.end !== 'done') throw new Error(t.error ? `CEO 处理${word[t.end] ?? '没有完成'}：${t.error}` : `CEO 处理${word[t.end] ?? '没有完成'}`);
+          return { summary: (t.reply ?? 'CEO 处理完了，没有回复。').slice(0, 4000) };
+        }
+        await tick();
+      }
+    }
+    if (!job.targetId) throw new Error('这个巡检没有指定项目组');
+    const rt = await this.loadGroup(job.targetId);
+    if (!rt) throw new Error('目标项目组已经被删除了，请修改或删除这个巡检');
+    ctx.onTarget?.(`项目组「${rt.config.name}」`);
+    const msgId = await this.dispatchGroup(rt, text, { from: { kind: 'automation', name: job.name }, ...(ctx.isolated ? { cwd: workdir } : {}) });
+    try {
+      for (;;) {
+        if (rt.removed) throw new Error('目标项目组在巡检过程中被删除了');
+        const t = rt.trace(msgId);
+        if (t.state === 'gone') throw new Error('巡检任务没有做：排队时被停止了');
+        if (t.state === 'ended') {
+          if (t.end !== 'done') throw new Error(t.error ? `项目组的任务${word[t.end] ?? '没有完成'}：${t.error}` : `项目组的任务${word[t.end] ?? '没有完成'}`);
+          const result = (t.result ?? '项目组做完了，没有留下总结。').slice(0, 4000);
+          return { summary: t.accepted === false ? `（监工验收没通过）\n${result}` : result };
+        }
+        await tick();
+      }
+    } catch (e) {
+      // 巡检被删了、应用要关了：组里这个任务也停下来（别的排队消息照常处理）
+      if (ctx.signal.aborted && !rt.removed && !this.shuttingDown) rt.cancelMessage(msgId, `定时巡检「${job.name}」被停止了`);
+      throw e;
+    }
   }
 
   async cancelGroupTask(groupId: string): Promise<void> {
@@ -2028,6 +2278,391 @@ export class AppService extends EventEmitter implements CollabApi {
     for (const g of groups) await this.removeMember(g, e.id);
     await this.staff.remove(e.id);
     return { teams: groups.map((g) => g.config.name) };
+  }
+
+  // ---------------- V1/V2/V3 通用工作台（编程 + 科研/文档） ----------------
+
+  async wbListCheckpoints(groupId: string): Promise<CheckpointRecord[]> {
+    await this.init();
+    return this.checkpoints.listCheckpoints(String(groupId ?? ''));
+  }
+
+  async wbCreateCheckpoint(groupId: string, label: string, turnId?: string): Promise<CheckpointRecord> {
+    const rt = await this.group(groupId);
+    return this.checkpoints.createCheckpoint({
+      groupId,
+      cwd: rt.config.cwd,
+      label: String(label ?? '').trim() || '工作区快照',
+      ...(turnId ? { turnId } : {}),
+    });
+  }
+
+  async wbGetDiff(groupId: string, baseCheckpointId?: string): Promise<WorkspaceDiffResult> {
+    const rt = await this.group(groupId);
+    return this.checkpoints.getWorkspaceDiff({
+      groupId,
+      cwd: rt.config.cwd,
+      ...(baseCheckpointId ? { baseCheckpointId } : {}),
+    });
+  }
+
+  async wbRevertCheckpoint(groupId: string, checkpointId: string): Promise<{ ok: boolean; restoredRef: string; backupCheckpointId: string }> {
+    await this.group(groupId);
+    return this.checkpoints.revertToCheckpoint(groupId, checkpointId);
+  }
+
+  async wbCommitChanges(groupId: string, message: string): Promise<GitDeliveryResult> {
+    const rt = await this.group(groupId);
+    return this.checkpoints.commitChanges(rt.config.cwd, String(message ?? '').trim());
+  }
+
+  async wbCreatePr(groupId: string, opts: { title: string; body?: string; draft?: boolean }): Promise<GitDeliveryResult> {
+    const rt = await this.group(groupId);
+    return this.checkpoints.createPullRequest(rt.config.cwd, opts);
+  }
+
+  async wbListFiles(cwd: string, query?: string, limit?: number): Promise<WorkspaceFileItem[]> {
+    await this.init();
+    const target = resolve(expandHome(String(cwd ?? '')));
+    return listWorkspaceFiles(target, query, limit);
+  }
+
+  async wbListSlashPrompts(cwd?: string): Promise<SlashPromptTemplate[]> {
+    await this.init();
+    const target = cwd ? resolve(expandHome(String(cwd))) : undefined;
+    return loadSlashPrompts(target);
+  }
+
+  async wbSaveAttachment(groupId: string, upload: AttachmentUpload): Promise<SavedAttachment> {
+    await this.group(groupId);
+    return saveAttachment(this.dataDir, groupId, upload);
+  }
+
+  async wbExportReport(groupId: string, format: 'markdown' | 'html', saveToDisk = false): Promise<ExportReportResult> {
+    const rt = await this.group(groupId);
+    const outputDir = saveToDisk ? join(rt.config.cwd, '.agentcollab', 'reports') : undefined;
+    return exportGroupReport({
+      config: structuredClone(rt.config),
+      events: [...rt.events],
+      blueprint: rt.blueprint ? { ...rt.blueprint } : undefined,
+      format: format === 'html' ? 'html' : 'markdown',
+      ...(outputDir ? { outputDir } : {}),
+    });
+  }
+
+  async wbBuildSummaryHandoff(groupId: string): Promise<SummaryHandoffResult> {
+    const rt = await this.group(groupId);
+    return buildSummaryHandoff({
+      config: structuredClone(rt.config),
+      events: [...rt.events],
+      blueprint: rt.blueprint ? { ...rt.blueprint } : undefined,
+    });
+  }
+
+  async wbOpenExternalApp(cwd: string, app: ExternalApp): Promise<{ ok: boolean; message?: string }> {
+    await this.init();
+    return openInApp(app, resolve(expandHome(String(cwd ?? ''))));
+  }
+
+  async wbGetGroupMeta(groupId: string): Promise<WorkbenchGroupMeta> {
+    await this.init();
+    return this.wbPolicies.get(String(groupId ?? ''));
+  }
+
+  async wbSaveGroupMeta(groupId: string, patch: Partial<WorkbenchGroupMeta>): Promise<WorkbenchGroupMeta> {
+    await this.group(groupId);
+    return this.wbPolicies.set(groupId, patch ?? {});
+  }
+
+  async wbGetBudgetStatus(groupId: string): Promise<BudgetStatus> {
+    const rt = await this.group(groupId);
+    return this.budgetOf(rt);
+  }
+
+  private budgetOf(rt: GroupRuntime): BudgetStatus {
+    const policy = normalizeBudgetPolicy(this.wbPolicies.get(rt.id).budget ?? DEFAULT_BUDGET_POLICY);
+    return evaluateBudget(policy, groupUsage(rt.events));
+  }
+
+  /** 项目组的工作台策略（每一步现取）：开了预算熔断、开了安全护栏、选了项目形态才有 */
+  private groupPolicies(groupId: string): GroupPolicies | undefined {
+    let meta: WorkbenchGroupMeta;
+    try {
+      meta = this.wbPolicies.get(groupId);
+    } catch {
+      return undefined;
+    }
+    const budget = meta.budget?.enabled ? normalizeBudgetPolicy(meta.budget) : undefined;
+    const guardrail = meta.guardrail ? normalizeGuardrailPolicy(meta.guardrail) : undefined;
+    const projectKind = meta.projectKind && meta.projectKind !== 'auto' ? meta.projectKind : undefined;
+    const rt = this.groups.get(groupId);
+    if ((!budget || !rt) && !guardrail?.enabled && !projectKind) return undefined;
+    return {
+      ...(budget && rt ? { budget: () => this.budgetOf(rt), pauseOnExceed: budget.pauseOnExceed } : {}),
+      ...(guardrail?.enabled ? { guardrail } : {}),
+      ...(projectKind ? { projectKind } : {}),
+      shadowRoot: join(this.dataDir, 'shadow-repos'),
+      backupRoot: join(this.dataDir, 'guard-backups', groupId.replace(/[^\w-]/g, '_')),
+    };
+  }
+
+  async wbListRules(cwd: string, activePaths?: string[]): Promise<WorkspaceRule[]> {
+    await this.init();
+    return loadWorkspaceRules(resolve(expandHome(String(cwd ?? ''))), activePaths);
+  }
+
+  async wbSaveRule(
+    cwd: string,
+    input: { name: string; description: string; globs: string[]; alwaysApply: boolean; body: string },
+  ): Promise<WorkspaceRule> {
+    await this.init();
+    return saveWorkspaceRule(resolve(expandHome(String(cwd ?? ''))), input);
+  }
+
+  async wbDeleteRule(cwd: string, name: string): Promise<void> {
+    await this.init();
+    await deleteWorkspaceRule(resolve(expandHome(String(cwd ?? ''))), name);
+  }
+
+  async wbGetArtifacts(groupId: string): Promise<{ artifacts: ExtractedArtifact[]; previewUrls: PreviewUrlHint[] }> {
+    const rt = await this.group(groupId);
+    return extractArtifactsFromEvents([...rt.events]);
+  }
+
+  async wbSaveArtifact(groupId: string, artifact: ExtractedArtifact, filename?: string): Promise<{ path: string }> {
+    const rt = await this.group(groupId);
+    const savedPath = await saveArtifactToFile(rt.config.cwd, artifact, filename);
+    return { path: savedPath };
+  }
+
+  async wbGetCageStatus(cwd?: string, live?: boolean, force?: boolean): Promise<CageNodeStatus> {
+    await this.init();
+    return detectCageStatus({
+      projectDir: cwd ? resolve(expandHome(String(cwd))) : undefined,
+      customAgents: this.settings.customAgents,
+      live: Boolean(live),
+      force: Boolean(force),
+    });
+  }
+
+  async wbOpenCageView(
+    view: 'collab' | 'accounts' | 'storage',
+    projectDir?: string,
+  ): Promise<{ ok: boolean; url: string; error?: string }> {
+    await this.init();
+    const safeView = view === 'accounts' || view === 'storage' ? view : 'collab';
+    const normDir = projectDir && String(projectDir).trim() ? resolve(expandHome(String(projectDir).trim())) : undefined;
+    const cage = await this.wbGetCageStatus(normDir, false, false);
+    const rawBase = (cage.cageUiUrl || 'http://127.0.0.1:18924').trim();
+    const base = (/^https?:\/\//i.test(rawBase) ? rawBase : 'http://127.0.0.1:18924').replace(/\/+$/, '');
+    const url = `${base}#${safeView}${normDir ? `?dir=${encodeURIComponent(normDir)}` : ''}`;
+
+    let uiHost = '127.0.0.1';
+    let uiPort = 18924;
+    try {
+      const parsed = new URL(base);
+      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
+        uiHost = '127.0.0.1';
+        uiPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+      }
+    } catch {
+      /* 使用默认 127.0.0.1:18924 */
+    }
+
+    const inTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+    if (!inTest && cage.acpScriptPath && !(await tcpPortOpen(uiHost, uiPort, 250))) {
+      const serverScript = resolve(dirname(cage.acpScriptPath), '..', 'server.mjs');
+      try {
+        const info = await stat(serverScript);
+        if (info.isFile()) {
+          const env = await getAgentEnv();
+          const preferred = cage.acpCommand || 'node';
+          const resolvedNode = which(preferred, env) || which('node', env);
+          const spawnCmd = resolvedNode || process.execPath;
+          const spawnEnv = resolvedNode ? env : { ...env, ELECTRON_RUN_AS_NODE: '1' };
+          const child = spawn(spawnCmd, [serverScript], {
+            cwd: dirname(serverScript),
+            env: spawnEnv,
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          child.on('error', () => undefined);
+          child.unref();
+
+          const deadline = Date.now() + 2500;
+          while (Date.now() < deadline) {
+            await sleep(150);
+            if (await tcpPortOpen(uiHost, uiPort, 200)) break;
+          }
+        }
+      } catch {
+        /* 找不到 server.mjs 或拉起失败时继续尝试打开 URL */
+      }
+    }
+
+    const opened = await openExternalUrlSafe(url);
+    return opened.ok ? { ok: true, url } : { ok: false, url, error: opened.error };
+  }
+
+  async wbHireTeamPreset(presetId: TeamPresetId): Promise<Employee[]> {
+    await this.init();
+    const preset = TEAM_PRESETS[presetId] ?? TEAM_PRESETS.coding;
+    // 用你添加的 agent：优先装好、登录了的；一个都没添加就说清楚（不拿演示 agent 凑数）
+    const added: AgentId[] = [...this.settings.nativeAgents, ...this.settings.customAgents.map((d) => d.id)];
+    if (!added.length) throw new Error('还没有添加任何 agent：先在「设置 → Agent 管理」里添加一个（比如 Claude Code），再招团队');
+    const statuses = this.knownStatuses();
+    const defaultAgent = added.find((id) => statuses.some((st) => st.id === id && st.installed && st.loggedIn !== false)) ?? added[0];
+    const cageAgent = this.settings.customAgents.find((a) => /cage/i.test(a.name) || /cage-acp/i.test(a.args.join(' ')))?.id;
+    const created: Employee[] = [];
+    for (const m of preset.members) {
+      let name = m.name;
+      let suffix = 2;
+      while (this.staff.list().some((e) => sameName(e.name, name))) {
+        name = `${m.name}${suffix++}`;
+      }
+      const chosenAgent = presetId === 'research' && m.defaultPermission === 'read' && cageAgent ? cageAgent : defaultAgent;
+      const emp = await this.staff.create({
+        name,
+        agent: chosenAgent,
+        title: m.title,
+        focus: m.focus,
+        intro: m.intro,
+        skills: m.skills,
+      });
+      created.push(emp);
+    }
+    return created;
+  }
+
+  async wbSearchDocs(cwd: string, query: string, opts?: { limit?: number; extFilter?: string[] }): Promise<DocSearchResult> {
+    await this.init();
+    return this.docIndex.search(resolve(expandHome(String(cwd ?? ''))), String(query ?? ''), opts);
+  }
+
+  async wbListAutomations(): Promise<AutomationJob[]> {
+    await this.init();
+    return this.automations.listJobs();
+  }
+
+  async wbCreateAutomation(input: AutomationJobInput): Promise<AutomationJob> {
+    await this.init();
+    return this.automations.createJob(input);
+  }
+
+  async wbUpdateAutomation(id: string, patch: Partial<AutomationJobInput>): Promise<AutomationJob> {
+    await this.init();
+    return this.automations.updateJob(id, patch);
+  }
+
+  async wbDeleteAutomation(id: string): Promise<void> {
+    await this.init();
+    this.automations.deleteJob(id);
+  }
+
+  /** 立即跑一次：马上返回（状态「运行中」），跑完时通过推送让界面刷新 */
+  async wbRunAutomationNow(id: string): Promise<AutomationRunRecord> {
+    await this.init();
+    const { run, done } = this.automations.startJob(String(id ?? ''));
+    void done;
+    return run;
+  }
+
+  async wbListAutomationRuns(limit?: number): Promise<AutomationRunRecord[]> {
+    await this.init();
+    return this.automations.listRuns(limit);
+  }
+
+  async wbDecideAutomationRun(runId: string, decision: Extract<AutomationReviewStatus, 'merged' | 'discarded'>): Promise<AutomationRunRecord> {
+    await this.init();
+    return this.automations.decideRun(runId, decision);
+  }
+
+  async wbGetRemoteStatus(): Promise<RemoteServerStatus> {
+    await this.init();
+    return this.remoteServer.getStatus();
+  }
+
+  async wbStartRemote(override?: Partial<RemoteServerConfig>): Promise<RemoteServerStatus> {
+    await this.init();
+    return this.remoteServer.start(override);
+  }
+
+  async wbStopRemote(): Promise<RemoteServerStatus> {
+    await this.init();
+    return this.remoteServer.stop();
+  }
+
+  async wbRotateRemoteToken(): Promise<RemoteServerStatus> {
+    await this.init();
+    return this.remoteServer.rotateToken();
+  }
+
+  async wbGetWeComStatus(): Promise<WeComBotStatus> {
+    await this.init();
+    return this.wecomBridge.getStatus();
+  }
+
+  async wbSaveWeComConfig(patch: WeComBotConfigPatch): Promise<WeComBotStatus> {
+    await this.init();
+    return this.wecomBridge.saveConfig(patch);
+  }
+
+  async wbStartWeCom(): Promise<WeComBotStatus> {
+    await this.init();
+    return this.wecomBridge.start();
+  }
+
+  async wbStopWeCom(): Promise<WeComBotStatus> {
+    await this.init();
+    return this.wecomBridge.stop();
+  }
+
+  async wbBindWeComChat(chatId: string, groupId: string | null): Promise<WeComBotStatus> {
+    await this.init();
+    return this.wecomBridge.bindChat(chatId, groupId);
+  }
+
+  async wbTestWeComPush(chatId?: string, text?: string): Promise<{ ok: boolean; error?: string }> {
+    await this.init();
+    return this.wecomBridge.testPush(chatId, text);
+  }
+
+  async wbSyncWeComGroups(opts?: { groupId?: string; replayHistory?: boolean }) {
+    await this.init();
+    return this.wecomBridge.syncGroups(opts);
+  }
+
+  async wbReplayWeComHistory(groupId: string, opts?: { chatId?: string; count?: number }) {
+    await this.init();
+    return this.wecomBridge.replayHistory(groupId, opts);
+  }
+
+  async wbGetWeComEgressIp(viaCageSsh?: boolean) {
+    await this.init();
+    return this.wecomBridge.getEgressIp(viaCageSsh);
+  }
+
+  async wbListInbox(): Promise<InboxItem[]> {
+    await this.init();
+    const groups = await this.listGroups();
+    const budgetPaused: { groupId: string; groupName: string; message: string; ts: number }[] = [];
+    for (const g of groups) {
+      const meta = this.wbPolicies.get(g.id);
+      if (!meta.budget?.enabled) continue;
+      const b = await this.wbGetBudgetStatus(g.id).catch(() => undefined);
+      if (b && b.state === 'exceeded') {
+        budgetPaused.push({ groupId: g.id, groupName: g.name, message: b.message ?? '已达到预算上限', ts: g.updatedAt });
+      }
+    }
+    return collectInboxItems({
+      groups,
+      ceo: this.ceo?.summary(),
+      ceoEvents: this.ceo ? [...this.ceo.events] : [],
+      automationRuns: this.automations.listRuns(50),
+      lessons: this.lessons.list(),
+      budgetPaused,
+    });
   }
 
   // ---------------- 事件流 ----------------

@@ -806,7 +806,7 @@ function CeoComposer({ config, summary }: { config: CeoConfig; summary: CeoSumma
 
   return (
     <div className="composer">
-      <div className="composer-box">
+      <div className="composer-box composer-dock">
         <textarea
           ref={ref}
           className="composer-input"
@@ -824,14 +824,21 @@ function CeoComposer({ config, summary }: { config: CeoConfig; summary: CeoSumma
             }
           }}
         />
-        <button className="btn primary" onClick={() => void send()} disabled={!text.trim() || sending}>
-          {sending ? <Spinner size={15} /> : <SendHorizontal size={15} />}
-          发送
-        </button>
+        <div className="composer-toolbar">
+          <div className="composer-toolbar-left">
+            <span className="composer-shortcut">Enter 发送 · Shift+Enter 换行</span>
+          </div>
+          <div className="composer-toolbar-right">
+            <button className="btn primary" onClick={() => void send()} disabled={!text.trim() || sending}>
+              {sending ? <Spinner size={14} /> : <SendHorizontal size={14} />}
+              发送
+            </button>
+          </div>
+        </div>
       </div>
       <div className="composer-hint muted small">
         <span>
-          {hint} · Enter 发送，Shift + Enter 换行
+          {hint}
           {summary.queued > 0 ? ` · 还有 ${summary.queued} 件事排队` : ''}
         </span>
       </div>

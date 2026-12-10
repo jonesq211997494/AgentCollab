@@ -1,10 +1,12 @@
-import { CircleAlert, CircleCheck, CircleHelp, CircleX, Download, ExternalLink, Hourglass, KeyRound, Pencil, Plus, RefreshCw, Trash2, UserRound } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { CircleAlert, CircleCheck, CircleHelp, CircleX, Download, ExternalLink, Hourglass, KeyRound, Pencil, Plus, RefreshCw, Shield, Trash2, UserRound } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { formatClock } from '../../../shared/accounts';
 import { BUILTIN_AGENTS, customAgentMeta, isNativeAgent, type AgentMeta } from '../../../shared/agents';
 import type { AgentId, AgentSettings, AgentStatus, CustomAgentDef, NativeAgentId } from '../../../shared/types';
-import { bridge } from '../api';
+import type { CageNodeStatus } from '../../../shared/workbench';
+import { bridge, cleanError } from '../api';
 import {
+  addCageClaudeAgent,
   addNativeAgents,
   installNativeAgent,
   loadAccounts,
@@ -18,8 +20,17 @@ import {
   toast,
   useStore,
 } from '../store';
+import { wbGetCageStatus } from '../workbenchApi';
 import { EditAgentDialog, InstallLog } from './AgentDialog';
 import { AgentAvatar, CopyButton, Spinner, useCustomAgents } from './ui';
+
+function isCageCustomAgent(def?: CustomAgentDef): boolean {
+  return Boolean(
+    def &&
+      def.kind === 'acp' &&
+      [def.id, def.name, def.command, ...def.args].some((s) => /(?:^|[^a-z0-9])cage(?:$|[^a-z0-9])/i.test(s)),
+  );
+}
 
 export function AgentsPage() {
   const agents = useStore((s) => s.agents);
@@ -27,14 +38,82 @@ export function AgentsPage() {
   const settings = useStore((s) => s.settings);
   const custom = useCustomAgents();
   const [editing, setEditing] = useState<CustomAgentDef>();
+  const [cage, setCage] = useState<CageNodeStatus>();
+  const [addingCage, setAddingCage] = useState(false);
+  const [probingCage, setProbingCage] = useState(false);
+  const lastAuthSigRef = useRef<string>('');
   const natives = settings?.nativeAgents ?? [];
   const status = (id: AgentId) => agents?.find((a) => a.id === id);
   const empty = natives.length === 0 && custom.length === 0;
+  const hasCage = Boolean(cage?.addedAgentId || custom.some(isCageCustomAgent));
   // 各家登录的几个账号（卡片上一键换）
   const nativeKey = natives.join(',');
   useEffect(() => {
     for (const id of nativeKey ? nativeKey.split(',') : []) void loadAccounts(id);
   }, [nativeKey]);
+
+  const pollCage = async (live: boolean, force = false) => {
+    if (force) setProbingCage(true);
+    try {
+      const next = await wbGetCageStatus(undefined, live, force);
+      setCage(next);
+      const sig = `${String(next.loggedIn)}|${next.accountId ?? ''}|${next.accountEmail ?? ''}|${next.subscriptionType ?? ''}`;
+      if (lastAuthSigRef.current && lastAuthSigRef.current !== sig && typeof next.loggedIn === 'boolean') {
+        lastAuthSigRef.current = sig;
+        if (hasCage) void refreshAgents(true);
+        if (next.loggedIn) {
+          toast(`检测到 Cage 账号已登录：${next.accountName || next.accountId || '默认主号'}${next.accountEmail ? ` (${next.accountEmail})` : ''}`, 'success');
+        } else {
+          toast('检测到 Cage Claude 账号已退出登录', 'info');
+        }
+      } else if (!lastAuthSigRef.current && typeof next.loggedIn === 'boolean') {
+        lastAuthSigRef.current = sig;
+      }
+    } catch {
+      /* ignore transient poll failures */
+    } finally {
+      if (force) setProbingCage(false);
+    }
+  };
+
+  useEffect(() => {
+    void pollCage(false, false).then(() => pollCage(true, false));
+    const fastTimer = setInterval(() => {
+      if (!document.hidden) void pollCage(false, false);
+    }, 8000);
+    const liveTimer = setInterval(() => {
+      if (!document.hidden) void pollCage(true, false);
+    }, 60000);
+    const onFocus = () => {
+      if (!document.hidden) void pollCage(true, false);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      clearInterval(fastTimer);
+      clearInterval(liveTimer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [custom.length]);
+
+  const handleQuickAddCage = async () => {
+    setAddingCage(true);
+    try {
+      const def = await addCageClaudeAgent(cage?.acpScriptPath, cage?.acpCommand);
+      toast(`已一键添加 ${def.name}`, 'success', { detail: '正在检测 Cage ACP 握手连接…' });
+      void pollCage(true, false);
+    } catch (e) {
+      toast(`添加 Cage-Claude 失败：${cleanError(e)}`, 'error');
+    } finally {
+      setAddingCage(false);
+    }
+  };
+
+  const handleRefreshCageAuth = async () => {
+    await pollCage(true, true);
+    if (hasCage) void refreshAgents(true);
+  };
 
   return (
     <div className="page">
@@ -47,6 +126,17 @@ export function AgentsPage() {
             </p>
           </div>
           <div className="row">
+            {!hasCage && cage?.acpScriptPath && (
+              <button
+                className="btn"
+                onClick={() => void handleQuickAddCage()}
+                disabled={addingCage}
+                title={`自动接入 ${cage.acpScriptPath}`}
+              >
+                {addingCage ? <Spinner size={14} /> : <Shield size={14} />}
+                一键添加 Cage-Claude
+              </button>
+            )}
             <button className="btn primary" onClick={() => openAddAgent('local')}>
               <Plus size={14} />
               添加 agent
@@ -59,7 +149,7 @@ export function AgentsPage() {
         </header>
 
         {empty ? (
-          <GetStarted />
+          <GetStarted cage={cage} addingCage={addingCage} onAddCage={handleQuickAddCage} />
         ) : (
           <div className="agent-cards">
             {natives.map((id) => (
@@ -73,6 +163,9 @@ export function AgentsPage() {
                 def={d}
                 status={status(d.id)}
                 settings={settings?.agents[d.id] ?? {}}
+                cage={isCageCustomAgent(d) ? cage : undefined}
+                probingCage={isCageCustomAgent(d) ? probingCage : false}
+                onRefreshCage={isCageCustomAgent(d) ? handleRefreshCageAuth : undefined}
                 onEdit={() => setEditing(d)}
               />
             ))}
@@ -118,7 +211,15 @@ export function AgentsPage() {
 }
 
 /** 一个 agent 都还没添加时：检测本机装了哪几家，一键全部添加 */
-function GetStarted() {
+function GetStarted({
+  cage,
+  addingCage,
+  onAddCage,
+}: {
+  cage?: CageNodeStatus;
+  addingCage?: boolean;
+  onAddCage?: () => Promise<void>;
+}) {
   const natives = useStore((s) => s.natives);
   const loading = useStore((s) => s.nativesLoading);
   const [busy, setBusy] = useState(false);
@@ -164,6 +265,12 @@ function GetStarted() {
               {busy ? <Spinner size={14} /> : <Plus size={14} />}
               全部添加
             </button>
+            {cage?.acpScriptPath && !cage.addedAgentId && onAddCage && (
+              <button className="btn" disabled={addingCage} onClick={() => void onAddCage()}>
+                {addingCage ? <Spinner size={14} /> : <Shield size={14} />}
+                一键添加 Cage-Claude
+              </button>
+            )}
             <button className="btn" onClick={() => openAddAgent('local')}>
               挑着添加，或者添加别的…
             </button>
@@ -171,9 +278,15 @@ function GetStarted() {
         </>
       ) : (
         <>
-          <div className="muted">这台电脑上没有找到 Claude Code、Codex CLI、Gemini CLI。可以一键安装它们，也可以从 ACP 目录添加别的 agent。</div>
+          <div className="muted">这台电脑上没有找到 Claude Code、Codex CLI、Gemini CLI。可以一键安装它们，也可以一键接入 Claude Cage 或从 ACP 目录添加别的 agent。</div>
           <div className="row">
-            <button className="btn primary" onClick={() => openAddAgent('local')}>
+            {cage?.acpScriptPath && !cage.addedAgentId && onAddCage && (
+              <button className="btn primary" disabled={addingCage} onClick={() => void onAddCage()}>
+                {addingCage ? <Spinner size={14} /> : <Shield size={14} />}
+                一键添加 Cage-Claude
+              </button>
+            )}
+            <button className={cage?.acpScriptPath && !cage.addedAgentId ? 'btn' : 'btn primary'} onClick={() => openAddAgent('local')}>
               <Plus size={14} />
               添加 agent
             </button>
@@ -222,6 +335,9 @@ function AgentCard({
   def,
   status,
   settings,
+  cage,
+  probingCage,
+  onRefreshCage,
   onEdit,
 }: {
   id: AgentId;
@@ -229,6 +345,9 @@ function AgentCard({
   def?: CustomAgentDef;
   status?: AgentStatus;
   settings: AgentSettings;
+  cage?: CageNodeStatus;
+  probingCage?: boolean;
+  onRefreshCage?: () => Promise<void>;
   onEdit?: () => void;
 }) {
   const [advanced, setAdvanced] = useState(false);
@@ -240,6 +359,16 @@ function AgentCard({
   const dirty = (form.path ?? '') !== (settings.path ?? '') || (form.model ?? '') !== (settings.model ?? '') || (form.extraArgs ?? '') !== (settings.extraArgs ?? '');
   const native = isNativeAgent(id);
   const removable = native || Boolean(def);
+  const effectiveStatus: AgentStatus | undefined =
+    cage && typeof cage.loggedIn === 'boolean'
+      ? {
+          id,
+          installed: status?.installed ?? true,
+          ...status,
+          loggedIn: cage.loggedIn,
+          detail: status?.detail || cage.detail,
+        }
+      : status;
 
   return (
     <div className="agent-card" data-agent={id}>
@@ -249,8 +378,39 @@ function AgentCard({
           <div className="agent-name">{meta.name}</div>
           <div className="muted small">{native ? `${meta.vendor} · 原生适配` : meta.vendor}</div>
         </div>
-        <LoginState s={status} kind={def?.kind} />
+        <LoginState s={effectiveStatus} kind={def?.kind} />
       </div>
+      {cage && typeof cage.loggedIn === 'boolean' && (
+        <div
+          className={`banner ${cage.loggedIn ? 'info' : 'warn'}`}
+          data-cage-auth-banner="true"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '8px 10px' }}
+        >
+          <div className="small" style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600 }}>
+              {cage.loggedIn
+                ? `已同步云端 Cage 账号：${cage.accountName || cage.accountId || '默认主号'}${cage.subscriptionType ? ` · ${cage.subscriptionType.toUpperCase()}` : ''}`
+                : `云端 Cage Claude CLI 尚未登录（当前：${cage.accountName || cage.accountId || '默认主号'}）`}
+            </div>
+            <div className="muted" style={{ marginTop: 2 }}>
+              {cage.accountEmail ? `${cage.accountEmail} · ` : ''}
+              {cage.sharedHistory ? '上下文全局共享 · ' : ''}
+              自动监测中{cage.authCheckedAt ? `（${formatClock(cage.authCheckedAt)} 核验）` : ''}
+            </div>
+          </div>
+          {onRefreshCage && (
+            <button
+              className="btn sm"
+              disabled={probingCage}
+              onClick={() => void onRefreshCage()}
+              title="立即通过 SSH 实测东京 VPS 上的最新 Claude 登录状态"
+            >
+              {probingCage ? <Spinner size={12} /> : <RefreshCw size={12} />}
+              刷新状态
+            </button>
+          )}
+        </div>
+      )}
       {def?.description && (
         <div className="small clamp-2" title={def.description}>
           {def.description}

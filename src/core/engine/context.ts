@@ -18,7 +18,7 @@ import type {
   UsageLimit,
 } from '../../shared/types';
 import type { CarryResult, LimitDecision, LimitUi } from '../accounts';
-import type { AgentDriver, AgentRunResult } from '../agents/types';
+import type { AgentDriver, AgentGuard, AgentRunResult } from '../agents/types';
 import { addWorktree, inspectRepo, initRepo, removeWorktree, safeRefName, type RepoInfo } from '../git';
 import type { HandoffStyle } from '../handoff';
 import { extractJson } from '../json';
@@ -90,6 +90,26 @@ export interface Worktree {
   base: string;
 }
 
+/** 一步的基本情况（给护栏看） */
+export interface TurnInfo {
+  pid: string;
+  name: string;
+  agent: AgentId;
+  title: string;
+  cwd: string;
+  permission: PermissionLevel;
+}
+
+/** 每一步的护栏（项目组的预算熔断、安全护栏） */
+export interface TurnHooks {
+  /** 开始前：预算用完了先问你（选停下就抛出 CancelledError）；记下改动的基线 */
+  before?(ctx: RunContext, t: TurnInfo): Promise<void>;
+  /** 这一步给 agent 的限制、附在提示词后面的说明 */
+  limits?(t: TurnInfo): { guard?: AgentGuard; note?: string } | undefined;
+  /** 做完后：检查改了哪些文件（cancelled 时只自动还原、不问你） */
+  after?(ctx: RunContext, t: TurnInfo & { ok: boolean; cancelled: boolean }): Promise<void>;
+}
+
 export interface RunDeps {
   runId: string;
   config: ContextConfig;
@@ -97,6 +117,7 @@ export interface RunDeps {
   idPrefix?: string;
   /** 各参与者的 CLI 会话。项目组传进来同一份，下一个任务还能接着上次的对话 */
   sessions?: Map<string, string>;
+  groupId?: string;
   settings: Settings;
   env: NodeJS.ProcessEnv;
   /**
@@ -114,6 +135,8 @@ export interface RunDeps {
   signal: AbortSignal;
   worktreeBase: string;
   waitAnswer: (askId: string) => Promise<{ choice: string; note?: string }>;
+  /** 每一步的护栏（不传就没有） */
+  turnHooks?: TurnHooks;
 }
 
 const PERM_RANK: Record<PermissionLevel, number> = { read: 0, edit: 1, full: 2 };
@@ -151,6 +174,8 @@ export class RunContext {
   private readonly knowhow = new Map<string, string>();
   /** 已经带上经验的会话（续接的会话在一个任务里只发一次） */
   private readonly knowhowSent = new Set<string>();
+  /** 已经带上护栏说明的会话（续接的会话在一个任务里只发一次） */
+  private readonly guardSent = new Set<string>();
 
   constructor(private readonly d: RunDeps) {
     this.runId = d.runId;
@@ -308,6 +333,11 @@ export class RunContext {
     this.emit({ type: 'result', title, markdown, data });
   }
 
+  /** Opt-in only: ACP members that bind a remote session to a specific group seat. */
+  private pinned(agent: AgentId): boolean {
+    return this.d.settings.customAgents?.some(d => d.id === agent && d.kind === 'acp' && d.env?.CAGE_PINNED_MEMBER === '1') ?? false;
+  }
+
   // ---- 调用 agent ----
   async ask(p: Participant, prompt: string, o: AskOptions): Promise<TurnResult> {
     this.throwIfCancelled();
@@ -319,6 +349,7 @@ export class RunContext {
     const cwd = o.cwd ?? this.cwd;
     const permission = capPermission(o.permission ?? p.permission, p.permission);
     let first = await this.runTurn(p, p.activeAgent, prompt, o, cwd, permission);
+    if (this.pinned(p.activeAgent)) return first; // Do not replay this job under another agent or account.
     // 账号的额度用完了：换个账号（自动换，或者问你），或者等额度恢复，然后这一步重来
     for (let n = 0; !first.ok && first.limit?.accountId && this.d.accounts && n < 6; n++) {
       const decision = await this.d.accounts.onLimit(first.agent, first.limit.accountId, first.limit, {
@@ -356,7 +387,7 @@ export class RunContext {
     const used = new Set(this.participants.map((p) => p.activeAgent));
     const sorted = [...order.filter((a) => used.has(a)), ...order.filter((a) => !used.has(a))];
     return sorted.find((a) => {
-      if (a === failed) return false;
+      if (a === failed || this.pinned(a)) return false;
       const s = statuses?.find((x) => x.id === a);
       if (!s) return isNativeAgent(a);
       return s.installed && s.loggedIn !== false;
@@ -378,7 +409,8 @@ export class RunContext {
     // 换过账号：会话记录跟到现在的账号里（Claude Code 复制过去，较早的工具输出精简掉）；
     // 接不上就开新会话，发这一步的完整说明，再附上原来会话里做过的操作（结果不带，需要时重新读取）
     let handoff = '';
-    if (resumeId && this.d.accounts) {
+    const pinned = this.pinned(agent);
+    if (resumeId && this.d.accounts && !pinned) {
       const prep = await this.d.accounts.prepareResume(agent, resumeId, cwd, 'actions').catch((): CarryResult => ({ resume: true }));
       if (!prep.resume) {
         this.sessions.delete(sessionKey);
@@ -402,6 +434,13 @@ export class RunContext {
     if (knowhow) this.knowhowSent.add(sessionKey);
     const agentSettings = this.d.settings.agents[agent] ?? {};
     const model = (agent === p.agent ? p.model : undefined) || agentSettings.model?.trim() || undefined;
+    // 护栏：预算用完了先问你；记下改动的基线；这一步的限制和说明
+    const hooks = this.d.turnHooks;
+    const info: TurnInfo = { pid: p.id, name: p.name, agent, title: o.title, cwd, permission };
+    if (hooks?.before) await hooks.before(this, info);
+    const limits = hooks?.limits?.(info);
+    if (limits?.note && (!resumeId || !this.guardSent.has(sessionKey))) actualPrompt += limits.note;
+    if (limits?.note) this.guardSent.add(sessionKey);
     // 这一步用的账号和它的环境（一起取，免得对不上）
     const account = this.d.accounts?.current(agent);
     const extraEnv = this.d.agentEnv?.(agent);
@@ -431,12 +470,14 @@ export class RunContext {
         permission,
         model,
         resumeSessionId: resumeId,
+        ...(pinned && this.d.groupId ? { pinnedMember: { groupId: this.d.groupId, memberId: p.id } } : {}),
         signal: this.d.signal,
         timeoutMs: Math.max(1, this.d.settings.turnTimeoutMin) * 60_000,
         onEvent: (event) => this.emit({ type: 'turn.event', turnId, pid: p.id, event }),
         settings: agentSettings,
         env: extraEnv && Object.keys(extraEnv).length ? { ...this.d.env, ...extraEnv } : this.d.env,
         allowCommands: o.allowCommands,
+        ...(limits?.guard ? { guard: limits.guard } : {}),
       });
     } catch (e) {
       r = { ok: false, text: '', error: errorMessage(e) };
@@ -466,7 +507,15 @@ export class RunContext {
       cancelled: r.cancelled,
       ...(limit ? { limit } : {}),
     });
-    if (r.cancelled || this.d.signal.aborted) throw new CancelledError();
+    const stopped = Boolean(r.cancelled || this.d.signal.aborted);
+    if (hooks?.after) {
+      try {
+        await hooks.after(this, { ...info, ok: r.ok, cancelled: stopped });
+      } catch (e) {
+        if (!stopped) throw e;
+      }
+    }
+    if (stopped) throw new CancelledError();
 
     // 额度用完了：不是会话的问题，不用重发；交给 ask() 换账号或者照常失败
     if (limit) {
@@ -485,7 +534,7 @@ export class RunContext {
     }
 
     // 续接会话失败（会话过期、CLI 不支持等）时，丢掉会话重新发送完整上下文
-    if (!r.ok && resumeId) {
+    if (!r.ok && resumeId && !pinned) {
       this.sessions.delete(sessionKey);
       this.note(`${p.name} 续接会话失败，改为重新发送完整上下文。`, 'warn');
       return this.runTurn(p, agent, o.fullPrompt ?? prompt, { ...o, resume: false }, cwd, permission, replacing);

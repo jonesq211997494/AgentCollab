@@ -33,6 +33,7 @@ const service = new AppService({
   secretBox: electronSecretBox,
   // 「用 Claude 桌面端授权」：claude:// 链接交给系统，由 Claude 桌面端打开（只放行授权链接）
   claudeDesktop: claudeDesktopHost((link) => shell.openExternal(link)),
+  staticDir: join(__dirname, '../renderer'),
 });
 const monitor = new MonitorService(monitorOptionsFromEnv(resourceRoot(), (line) => console.error(`[用量监控] ${line}`)));
 // Claude Code 运行时报告的 5 小时 / 每周额度已用比例，记进「用量」（它的日志里没有这些，见 core/agent-quota.ts）

@@ -6,20 +6,31 @@ import {
   Ban,
   ChevronRight,
   CircleAlert,
+  Clock,
   CircleCheck,
   CircleX,
   Crown,
+  Download,
+  ExternalLink,
+  FileCode2,
   Flag,
   FolderOpen,
   GraduationCap,
   Hand,
+  Hash,
   Hourglass,
   Megaphone,
+  MessageSquare,
+  Paperclip,
+  RefreshCw,
   SendHorizontal,
   Settings2,
+  Shield,
   ShieldCheck,
   ShieldX,
+  Slash,
   Square,
+  SquareTerminal,
   Trash2,
   UserPlus,
   Users,
@@ -27,6 +38,18 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { BudgetStatus, CageNodeStatus, SavedAttachment, SlashPromptTemplate, WeComBotStatus, WorkbenchGroupMeta, WorkspaceFileItem } from '../../../shared/workbench';
+import { wbGetBudgetStatus, wbGetCageStatus, wbGetGroupMeta, wbGetWeComStatus, wbListFiles, wbListSlashPrompts, wbOpenCageView, wbSaveAttachment } from '../workbenchApi';
+import {
+  ArtifactsPreviewPanel,
+  DiffCheckpointPanel,
+  DocSearchPanel,
+  ExportReportModal,
+  GroupTerminalDrawer,
+  PolicyRulesModal,
+  WB_SIDE_TABS,
+  type WbSideTab,
+} from './WorkbenchPanels';
 import { PERMISSION_LABELS } from '../../../shared/agents';
 import {
   COORDINATOR_PID,
@@ -45,7 +68,7 @@ import { PLANNER_NAME, PLANNER_PID, SUPERVISOR_NAME, SUPERVISOR_PID } from '../.
 import { CHOOSER_PID, GROWTH_PID_PREFIX, rankStaff, skillLevel, topSkills } from '../../../shared/staff';
 import type { AgentId, Employee, GroupConfig, GroupMember, GroupReporter, GroupStatus, GroupStyle, GroupSummary } from '../../../shared/types';
 import { bridge, call, cleanError } from '../api';
-import { addToGroup, askConfirm, deleteGroup, loadGroupView, navigateGroup, openEmployee, openEmployeeDialog, removeFromGroup, setSection, toast, useStore } from '../store';
+import { addToGroup, askConfirm, deleteGroup, loadGroupView, navigateGroup, openEmployee, openEmployeeDialog, openSettings, removeFromGroup, setSection, toast, useStore } from '../store';
 import type { Item, RunView, TextPart, ToolPart, TurnView } from '../timeline';
 import { Markdown } from './Markdown';
 import { LessonsRow } from './Memory';
@@ -77,6 +100,32 @@ const GROUP_STATUS: Record<GroupStatus, { label: string; cls: string }> = {
   running: { label: '干活中', cls: 'running' },
   waiting: { label: '等你回复', cls: 'waiting' },
 };
+
+function cageQuotaTone(pct: number): 'ok' | 'warn' | 'bad' {
+  if (pct >= 90) return 'bad';
+  if (pct >= 75) return 'warn';
+  return 'ok';
+}
+
+function cageResetTooltip(label: string, pct: number, resetsAt?: string): string {
+  const base = `${label} 额度已用 ${Math.round(pct)}%`;
+  if (!resetsAt) return base;
+  const d = new Date(resetsAt);
+  const fmt = Number.isNaN(d.getTime())
+    ? resetsAt
+    : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return `${base} · 重置：${fmt}`;
+}
+
+function cageSeatBadge(seat?: CageNodeStatus['seat']): { label: string; cls: 'ok' | 'warn' | 'cx-standard' } | undefined {
+  if (!seat) return undefined;
+  if (!seat.anyBusy) return { label: '席位空闲', cls: 'ok' };
+  if (seat.collabBusy) return { label: '协同运行中', cls: 'cx-standard' };
+  if (seat.ptyClaudeBusy) return { label: '终端占用', cls: 'warn' };
+  if (seat.desktopRunning) return { label: '桌面版占用', cls: 'warn' };
+  if (seat.localVmActive) return { label: '本地 VM 占用', cls: 'warn' };
+  return { label: seat.holder ? `${seat.holder}占用` : '席位占用', cls: 'warn' };
+}
 
 export function GroupStatusBadge({ status }: { status: GroupStatus }) {
   const m = GROUP_STATUS[status];
@@ -122,8 +171,73 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
   const stick = useRef(true);
   const [showJump, setShowJump] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [sideTab, setSideTab] = useState<WbSideTab>('overview');
+  const [termOpen, setTermOpen] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [showPolicy, setShowPolicy] = useState(false);
+  const [wbMeta, setWbMeta] = useState<WorkbenchGroupMeta>();
+  const [budget, setBudget] = useState<BudgetStatus>();
+  const [cage, setCage] = useState<CageNodeStatus>();
+  const [wecom, setWecom] = useState<WeComBotStatus>();
+  const [insertReq, setInsertReq] = useState<{ seq: number; text: string }>();
+  const insertText = (text: string) => setInsertReq((prev) => ({ seq: (prev?.seq ?? 0) + 1, text }));
   // 切到别的栏时来了新消息滚不动：切回来时再滚到最新
   const visible = useStore((s) => s.section === 'group');
+
+  useEffect(() => {
+    void wbGetGroupMeta(groupId).then(setWbMeta).catch(() => undefined);
+    void wbGetBudgetStatus(groupId).then(setBudget).catch(() => undefined);
+    void wbGetCageStatus(config.cwd, false).then(setCage).catch(() => undefined);
+  }, [groupId, config.cwd, view.totals.turns]);
+
+  useEffect(() => {
+    let alive = true;
+    void wbGetWeComStatus()
+      .then((s) => {
+        if (alive) setWecom(s);
+      })
+      .catch(() => undefined);
+    const unsub = bridge?.subscribe((msg) => {
+      if (msg.kind === 'wecomStatus') setWecom(msg.status);
+    });
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    void wbGetCageStatus(config.cwd, true).then(setCage).catch(() => undefined);
+    const fastTimer = setInterval(() => {
+      if (!document.hidden) void wbGetCageStatus(config.cwd, false).then(setCage).catch(() => undefined);
+    }, 10000);
+    const liveTimer = setInterval(() => {
+      if (!document.hidden) void wbGetCageStatus(config.cwd, true).then(setCage).catch(() => undefined);
+    }, 60000);
+    const onFocus = () => {
+      if (!document.hidden) void wbGetCageStatus(config.cwd, true).then(setCage).catch(() => undefined);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      clearInterval(fastTimer);
+      clearInterval(liveTimer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [visible, config.cwd]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === '`') {
+        e.preventDefault();
+        setTermOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     if (!busy) setStopping(false);
@@ -232,6 +346,55 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
 
   const running = Object.values(view.turns).filter((t) => t.state === 'running' && t.pid !== REPORTER_PID);
   const hasMessages = view.items.some((it) => it.kind === 'message');
+  const openCageView = async (viewName: 'collab' | 'accounts' | 'storage', dir?: string) => {
+    try {
+      const res = await wbOpenCageView(viewName, dir);
+      if (!res.ok) toast(res.error || '未能打开 Claude Cage', 'warn');
+    } catch (e) {
+      toast(`打开 Claude Cage 失败：${cleanError(e)}`, 'error');
+    }
+  };
+  const refreshCage = () => void wbGetCageStatus(config.cwd, true, true).then(setCage).catch(() => undefined);
+  const cageSeat = cageSeatBadge(cage?.seat);
+  const cage5h = cage?.quota?.supported ? cage.quota.fiveHourPercent : undefined;
+  const cage7d = cage?.quota?.supported ? cage.quota.sevenDayPercent : undefined;
+  const cageHeadTone: 'ok' | 'warn' | 'bad' =
+    cage5h !== undefined && cage5h >= 90
+      ? 'bad'
+      : cage?.loggedIn === false ||
+          !cage?.enrolled ||
+          (cage5h !== undefined && cage5h >= 75) ||
+          Boolean(cage?.seat?.anyBusy && !cage?.seat?.collabBusy)
+        ? 'warn'
+        : cage?.loggedIn === true || cage?.connected
+          ? 'ok'
+          : 'warn';
+  const cageAccessLabel = !cage?.enrolled
+    ? '未授权'
+    : cage.mode === 'rw' && cage.localExecAllowed
+      ? 'RW · 本机算力'
+      : cage.mode === 'rw'
+        ? 'RW'
+        : cage.mode === 'ro'
+          ? 'RO'
+          : '';
+
+  const wecomSynced = wecom?.appSync?.syncedGroups?.[groupId];
+  const wecomBoundChats = useMemo(() => {
+    if (!wecom) return [];
+    return Object.entries(wecom.chatBindings ?? {})
+      .filter(([, gid]) => gid === groupId)
+      .map(([chatId]) => chatId);
+  }, [wecom, groupId]);
+  const wecomIsDefault = Boolean(wecom?.defaultGroupId) && wecom?.defaultGroupId === groupId;
+  const wecomLinked = Boolean(wecomSynced) || wecomBoundChats.length > 0 || wecomIsDefault;
+  const wecomLinkDetail = [
+    wecomSynced ? `已同步企微群「${wecomSynced.name}」` : '',
+    wecomBoundChats.length > 0 ? `已绑定 ${wecomBoundChats.length} 个会话` : '',
+    !wecomSynced && wecomBoundChats.length === 0 && wecomIsDefault ? '默认路由到此项目组' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const renderItem = (it: Item, index: number) => {
     switch (it.kind) {
@@ -310,6 +473,76 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
           </span>
           <h1 title={config.name}>{config.name}</h1>
           <GroupStatusBadge status={summary.status} />
+          {cage?.available && (
+            <>
+              <button
+                className={`wb-head-pill ${cageHeadTone}`}
+                onClick={refreshCage}
+                title={`${cage.detail}${cage.inheritedFrom ? ` · 继承自 ${cage.inheritedFrom}` : ''}${cage.sharedHistory ? ' · 上下文全局共享' : ''}（点击立即实测最新状态）`}
+              >
+                <span className="wb-pill-dot" />
+                {cage.loggedIn === false
+                  ? 'Cage · 未登录'
+                  : `Cage${cageAccessLabel ? ` · ${cageAccessLabel}` : ''}${cage5h !== undefined ? ` · 5h ${Math.round(cage5h)}%` : ''}${cage7d !== undefined ? ` / 7d ${Math.round(cage7d)}%` : ''}${cageSeat && cage.seat?.anyBusy ? ` · ${cageSeat.label}` : ''}`}
+              </button>
+              {!cage.enrolled && (
+                <button
+                  className="wb-head-pill warn"
+                  onClick={() => void openCageView('collab', config.cwd)}
+                  title={`打开 Claude Cage 一键授权当前目录：${config.cwd}`}
+                >
+                  去 Cage 一键授权此目录 <ExternalLink size={11} />
+                </button>
+              )}
+              {(cage.loggedIn === false || (cage5h ?? 0) >= 85) && (
+                <button
+                  className={`wb-head-pill ${(cage5h ?? 0) >= 90 ? 'bad' : 'warn'}`}
+                  onClick={() => void openCageView('accounts')}
+                  title="打开 Claude Cage 登录或切换副号"
+                >
+                  去 Cage 登录 / 切副号 <ExternalLink size={11} />
+                </button>
+              )}
+              {cage.seat?.anyBusy && !cage.seat.collabBusy && (
+                <button
+                  className="wb-head-pill warn"
+                  onClick={() => void openCageView('collab', config.cwd)}
+                  title={cage.seat.holder ? `当前席位持有者：${cage.seat.holder}` : '席位被 Claude Cage 其他端占用，点击打开 Cage 查看'}
+                >
+                  席位被 Cage 占用 · 打开 Cage <ExternalLink size={11} />
+                </button>
+              )}
+            </>
+          )}
+          {wbMeta?.budget?.enabled && budget && (
+            <button
+              className={`wb-head-pill ${budget.state === 'exceeded' ? 'bad' : budget.state === 'warn' ? 'warn' : 'ok'}`}
+              onClick={() => setShowPolicy(true)}
+              title={budget.message || '预算熔断状态（点击配置）'}
+            >
+              {budgetPillText(budget, wbMeta.budget)}
+            </button>
+          )}
+          {wecom && wecomLinked && (
+            <button
+              className={`wb-head-pill ${wecom.authenticated || Boolean(wecomSynced) ? 'ok' : wecom.running ? 'warn' : ''}`}
+              onClick={() => openSettings('remote')}
+              title={
+                wecom.authenticated
+                  ? `企业微信在线 · ${wecomLinkDetail}（点击管理同步与绑定）`
+                  : wecomSynced
+                    ? `企微自建应用已同步 · ${wecomLinkDetail}${wecom.running ? '（机器人连接中）' : '（点击管理同步与连接）'}`
+                    : wecom.running
+                      ? `企业微信连接中 · ${wecomLinkDetail}（点击查看状态）`
+                      : `已关联企业微信（当前未连接）· ${wecomLinkDetail}（点击前往连接）`
+              }
+            >
+              <span className="wb-pill-dot" />
+              <MessageSquare size={11} />
+              {wecom.authenticated ? '企微已连' : wecomSynced ? '企微已同步' : '企微已绑'}
+              {wecomBoundChats.length > 1 ? ` · ${wecomBoundChats.length}` : ''}
+            </button>
+          )}
           <div className="run-actions">
             {config.reporter && (
               <button className="btn" onClick={() => void report()} title="请汇报员现在汇报一次进展">
@@ -323,6 +556,15 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
                 停止
               </button>
             )}
+            <button className="icon-btn" onClick={() => setTermOpen((v) => !v)} title="切换工作区终端抽屉（Ctrl+`）" aria-label="切换终端">
+              <SquareTerminal size={15} />
+            </button>
+            <button className="icon-btn" onClick={() => setShowExport(true)} title="导出战报 / 从摘要新开会话" aria-label="导出战报">
+              <Download size={15} />
+            </button>
+            <button className="icon-btn" onClick={() => setShowPolicy(true)} title="治理与规则：预算熔断、安全护栏、目录规则" aria-label="治理与规则">
+              <Shield size={15} />
+            </button>
             <button
               className="btn"
               onClick={() => navigateGroup({ page: 'edit', groupId })}
@@ -352,8 +594,9 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
               {view.totals.cost ? ` · ${fmtCost(view.totals.cost)}` : ''}
             </span>
           )}
-          <button className="link mono" title="在文件管理器中打开" onClick={() => void bridge?.openPath(config.cwd)}>
-            <FolderOpen size={13} /> {config.cwd}
+          <button className="link mono" title={`在文件管理器中打开：${config.cwd}`} onClick={() => void bridge?.openPath(config.cwd)}>
+            <FolderOpen size={13} />
+            {config.cwd}
           </button>
         </div>
       </header>
@@ -391,11 +634,49 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
               </button>
             )}
           </div>
-          <Composer groupId={groupId} config={config} names={names} summary={summary} view={view} pendingQuestion={pendingAsk?.question} />
+          <Composer
+            groupId={groupId}
+            config={config}
+            names={names}
+            summary={summary}
+            view={view}
+            pendingQuestion={pendingAsk?.question}
+            externalInsert={insertReq}
+          />
+          <GroupTerminalDrawer config={config} open={termOpen} onClose={() => setTermOpen(false)} />
         </div>
-        <SideBackdrop /> 
-        <GroupSide view={view} config={config} summary={summary} names={names} coordId={coordMember?.id} whoOf={whoOf} onReport={() => void report()} />
+        <SideBackdrop />
+        <GroupSide
+          view={view}
+          config={config}
+          summary={summary}
+          names={names}
+          coordId={coordMember?.id}
+          whoOf={whoOf}
+          onReport={() => void report()}
+          sideTab={sideTab}
+          onSideTab={setSideTab}
+          wbMeta={wbMeta}
+          budget={budget}
+          cage={cage}
+          onRefreshCage={refreshCage}
+          onOpenCageView={(v, dir) => void openCageView(v, dir)}
+          onOpenPolicy={() => setShowPolicy(true)}
+          onInsertPrompt={insertText}
+        />
       </div>
+      {showExport && <ExportReportModal groupId={groupId} groupName={config.name} onClose={() => setShowExport(false)} onInjectSummary={insertText} />}
+      {showPolicy && (
+        <PolicyRulesModal
+          groupId={groupId}
+          cwd={config.cwd}
+          onClose={() => setShowPolicy(false)}
+          onSaved={(m) => {
+            setWbMeta(m);
+            void wbGetBudgetStatus(groupId).then(setBudget).catch(() => undefined);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -454,6 +735,29 @@ function ConfigRow({ item }: { item: Extract<Item, { kind: 'config' }> }) {
   );
 }
 
+/** 预算上限：设了金额显示金额，设了 Token 显示 Token，两个都设了都显示 */
+function budgetCapText(p: NonNullable<WorkbenchGroupMeta['budget']>): string {
+  const parts = [p.maxCostUsd ? '$' + p.maxCostUsd : '', p.maxTokens ? `${fmtTokens(p.maxTokens)} tokens` : ''].filter(Boolean);
+  return parts.join(' / ') || '未设';
+}
+
+/** 顶栏预算胶囊：显示离上限更近的那一项（已用 / 上限） */
+function budgetPillText(b: BudgetStatus, p: NonNullable<WorkbenchGroupMeta['budget']>): string {
+  const byTokens = b.by ? b.by === 'tokens' : !p.maxCostUsd && Boolean(p.maxTokens);
+  if (byTokens) return `${fmtTokens(b.tokens)}${p.maxTokens ? ` / ${fmtTokens(p.maxTokens)}` : ''} tokens`;
+  return '$' + b.costUsd.toFixed(2) + (p.maxCostUsd ? ' / $' + p.maxCostUsd : '');
+}
+
+/** 随消息交给 agent 的目录规则：只标出名字（规则全文不放进你的消息里） */
+function RulesNote({ rules }: { rules?: string[] }) {
+  if (!rules?.length) return null;
+  return (
+    <div className="msg-rules" title="这些目录规则随消息交给了 agent，规则全文不显示在消息里">
+      <Hash size={11} /> 附带目录规则：{rules.join('、')}
+    </div>
+  );
+}
+
 function MessageBubble({ item, names }: { item: Extract<Item, { kind: 'message' }>; names: Record<string, string> }) {
   const targets = item.mentions.map((id) => (id === REPORTER_PID ? REPORTER_NAME : names[id])).filter(Boolean);
   // CEO 代你交代的任务：标出来，点一下回到 CEO 那里
@@ -469,6 +773,24 @@ function MessageBubble({ item, names }: { item: Extract<Item, { kind: 'message' 
             </button>
           </div>
           <div className="msg-text">{item.text}</div>
+          <RulesNote rules={item.rules} />
+        </div>
+      </div>
+    );
+  // 定时巡检到点交下来的：标出来，点一下去看巡检记录
+  if (item.from?.kind === 'automation')
+    return (
+      <div className="msg-row">
+        <div className="msg-bubble from-automation">
+          <div className="msg-meta">
+            <Clock size={11} /> 定时巡检「{item.from.name}」 · {clock(item.ts)}
+            {item.cwd && <span title={item.cwd}> · 在独立 worktree 里做</span>}
+            <button className="link small" onClick={() => openSettings('automations')}>
+              巡检记录
+            </button>
+          </div>
+          <div className="msg-text">{item.text}</div>
+          <RulesNote rules={item.rules} />
         </div>
       </div>
     );
@@ -481,6 +803,7 @@ function MessageBubble({ item, names }: { item: Extract<Item, { kind: 'message' 
           {item.style && <span> · 指定用「{styleName(item.style)}」</span>}
         </div>
         <div className="msg-text">{item.text}</div>
+        <RulesNote rules={item.rules} />
       </div>
     </div>
   );
@@ -726,6 +1049,7 @@ function Composer({
   summary,
   view,
   pendingQuestion,
+  externalInsert,
 }: {
   groupId: string;
   config: GroupConfig;
@@ -733,13 +1057,21 @@ function Composer({
   summary: GroupSummary;
   view: RunView;
   pendingQuestion?: string;
+  externalInsert?: { seq: number; text: string };
 }) {
   const employees = useStore((s) => s.employees);
   const [text, setTextState] = useState(() => drafts.get(groupId) ?? '');
   /** 给这一个任务指定的协同方式（空：按项目组的设置）；发出去后恢复 */
   const [style, setStyle] = useState<GroupStyle | ''>('');
   const [sending, setSending] = useState(false);
+  const [attachments, setAttachments] = useState<SavedAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [popover, setPopover] = useState<null | { kind: 'file' | 'slash'; query: string; startPos: number }>(null);
+  const [popIdx, setPopIdx] = useState(0);
+  const [fileItems, setFileItems] = useState<WorkspaceFileItem[]>([]);
+  const [slashItems, setSlashItems] = useState<SlashPromptTemplate[]>([]);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const setText = (t: string) => {
     drafts.set(groupId, t);
@@ -749,6 +1081,38 @@ function Composer({
   useEffect(() => {
     if (pendingQuestion) ref.current?.focus();
   }, [pendingQuestion]);
+
+  useEffect(() => {
+    if (!externalInsert?.text) return;
+    const prev = drafts.get(groupId) ?? '';
+    const next = prev ? `${prev}\n${externalInsert.text}` : externalInsert.text;
+    setText(next);
+    requestAnimationFrame(() => ref.current?.focus());
+  }, [externalInsert?.seq]);
+
+  useEffect(() => {
+    void wbListSlashPrompts(config.cwd).then(setSlashItems).catch(() => undefined);
+  }, [config.cwd]);
+
+  useEffect(() => {
+    if (popover?.kind !== 'file') return;
+    let alive = true;
+    void wbListFiles(config.cwd, popover.query, 18)
+      .then((list) => alive && setFileItems(list))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [popover?.kind, popover?.query, config.cwd]);
+
+  const filteredSlashes = useMemo(() => {
+    if (popover?.kind !== 'slash') return [];
+    const q = popover.query.trim().toLowerCase();
+    if (!q) return slashItems;
+    return slashItems.filter(
+      (s) => s.name.toLowerCase().includes(q) || s.title.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+    );
+  }, [popover, slashItems]);
 
   const insert = (name: string) => {
     const el = ref.current;
@@ -763,19 +1127,91 @@ function Composer({
     });
   };
 
+  const applyPopoverItem = (index: number) => {
+    if (!popover) return;
+    const el = ref.current;
+    const caret = el?.selectionStart ?? text.length;
+    const before = text.slice(0, popover.startPos);
+    const after = text.slice(caret);
+    if (popover.kind === 'file') {
+      const f = fileItems[index];
+      if (!f) return;
+      const inserted = `#${f.path} `;
+      setText(before + inserted + after);
+      setPopover(null);
+      requestAnimationFrame(() => {
+        el?.focus();
+        const pos = before.length + inserted.length;
+        el?.setSelectionRange(pos, pos);
+      });
+    } else {
+      const s = filteredSlashes[index];
+      if (!s) return;
+      setText(before + s.body + (after ? `\n${after}` : ''));
+      setPopover(null);
+      requestAnimationFrame(() => el?.focus());
+    }
+  };
+
+  const handleTextChange = (val: string, caret: number) => {
+    setText(val);
+    const left = val.slice(0, caret);
+    const fileMatch = /(?:^|\s)#([^\s#]*)$/.exec(left);
+    if (fileMatch) {
+      const startPos = caret - fileMatch[1].length - 1;
+      setPopover({ kind: 'file', query: fileMatch[1], startPos });
+      setPopIdx(0);
+      return;
+    }
+    const slashMatch = /^\/([^\s/]*)$/.exec(left);
+    if (slashMatch) {
+      setPopover({ kind: 'slash', query: slashMatch[1], startPos: 0 });
+      setPopIdx(0);
+      return;
+    }
+    if (popover) setPopover(null);
+  };
+
+  const uploadFile = async (file: File) => {
+    setUploading(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      const saved = await wbSaveAttachment(groupId, {
+        name: file.name || `paste-${Date.now()}.png`,
+        mime: file.type || 'application/octet-stream',
+        dataBase64: btoa(bin),
+      });
+      setAttachments((prev) => [...prev, saved]);
+      toast(`已附加 ${saved.name}`, 'success');
+    } catch (e) {
+      toast(`添加附件失败：${cleanError(e)}`, 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
   const choices = useMemo(() => styleChoices(config), [config]);
   // @ 了人：只让他们回复，用不上协同方式
   const mentioned = findMentions(text, names, Boolean(config.reporter)).length > 0;
   const styled = Boolean(style) && !pendingQuestion && !mentioned;
 
   const send = async () => {
-    const t = text.trim();
-    if (!t || sending) return;
+    const raw = text.trim();
+    if ((!raw && attachments.length === 0) || sending) return;
+    const attText = attachments.length
+      ? `\n\n[附件]\n${attachments.map((a) => `- ${a.isImage ? '图片' : '文件'} ${a.name}: \`${a.path}\``).join('\n')}`
+      : '';
+    const t = (raw || '请查看附件内容并处理。') + attText;
     setSending(true);
     try {
       await call('sendGroupMessage', groupId, t, undefined, styled && style ? style : undefined);
       setText('');
       setStyle('');
+      setAttachments([]);
+      setPopover(null);
     } catch (e) {
       toast(cleanError(e), 'error');
     } finally {
@@ -793,7 +1229,9 @@ function Composer({
       ? current === 'auto'
         ? '成员正在干活。现在发的消息，负责人安排下一步时会看到'
         : '成员正在干活。现在发的消息会排队，做完这件再处理'
-      : `不 @ 人：交给全组；@ 成员：只让他回复${config.reporter ? '；@汇报员：问进展' : ''}`;
+      : `不 @ 人：交给全组；@ 成员：只让他回复${config.reporter ? '；@汇报员：问进展' : ''} · 支持 #引用文件 /模板 Ctrl+V贴图`;
+
+  const popCount = popover?.kind === 'file' ? fileItems.length : popover?.kind === 'slash' ? filteredSlashes.length : 0;
 
   return (
     <div className="composer">
@@ -813,49 +1251,194 @@ function Composer({
           </button>
         )}
       </div>
-      <div className="composer-box">
-        <textarea
-          ref={ref}
-          className="composer-input"
-          rows={2}
-          value={text}
-          placeholder={pendingQuestion ? `回复负责人：${pendingQuestion}` : `在「${config.name}」里说点什么…`}
-          onChange={(e) => setText(e.target.value)}
-          onCompositionStart={() => (composing.current = true)}
-          onCompositionEnd={() => (composing.current = false)}
-          onKeyDown={(e) => {
-            // 输入法正在选字时的回车不算发送
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current && e.keyCode !== 229) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-        />
-        <button className="btn primary" onClick={() => void send()} disabled={!text.trim() || sending}>
-          {sending ? <Spinner size={15} /> : <SendHorizontal size={15} />}
-          发送
-        </button>
+
+      <div className="composer-anchor">
+        {popover && (
+          <div className="composer-popover" role="listbox">
+            <div className="composer-popover-head small muted">
+              {popover.kind === 'file' ? '引用工作区文件（#）' : '快捷提示词模板（/）'}
+              <button className="link small push-right" onClick={() => setPopover(null)}>
+                关闭
+              </button>
+            </div>
+            {popCount === 0 ? (
+              <div className="muted small" style={{ padding: '8px 10px' }}>
+                没有匹配项
+              </div>
+            ) : popover.kind === 'file' ? (
+              fileItems.map((f, i) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  className={`composer-popover-item ${i === popIdx ? 'active' : ''}`}
+                  onMouseEnter={() => setPopIdx(i)}
+                  onClick={() => applyPopoverItem(i)}
+                >
+                  <FileCode2 size={13} className="muted" />
+                  <span className="mono small ellipsis">{f.path}</span>
+                  {f.isDoc && <span className="chip push-right">文档</span>}
+                </button>
+              ))
+            ) : (
+              filteredSlashes.map((s, i) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={`composer-popover-item ${i === popIdx ? 'active' : ''}`}
+                  onMouseEnter={() => setPopIdx(i)}
+                  onClick={() => applyPopoverItem(i)}
+                >
+                  <span className="mono small">/{s.name}</span>
+                  <span className="small ellipsis">{s.title}</span>
+                  <span className={`chip push-right ${s.category === 'research' ? 'cx-complex' : 'cx-standard'}`}>
+                    {s.category === 'research' ? '科研' : s.category === 'coding' ? '编程' : '自定义'}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+
+        <div className="composer-box composer-dock">
+          {attachments.length > 0 && (
+            <div className="composer-attachments">
+              {attachments.map((a) => (
+                <span key={a.id} className="composer-att-chip">
+                  <Paperclip size={11} />
+                  <span className="ellipsis">{a.name}</span>
+                  <button type="button" className="chip-x" onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== a.id))}>
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <textarea
+            ref={ref}
+            className="composer-input"
+            rows={2}
+            value={text}
+            placeholder={pendingQuestion ? `回复负责人：${pendingQuestion}` : `在「${config.name}」里说点什么…（支持 #引用文件、/模板、Ctrl+V 贴图）`}
+            onChange={(e) => handleTextChange(e.target.value, e.target.selectionStart)}
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData?.files ?? []);
+              if (files.length > 0) {
+                e.preventDefault();
+                for (const f of files) void uploadFile(f);
+              }
+            }}
+            onCompositionStart={() => (composing.current = true)}
+            onCompositionEnd={() => (composing.current = false)}
+            onKeyDown={(e) => {
+              if (popover && popCount > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setPopIdx((i) => (i + 1) % popCount);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setPopIdx((i) => (i - 1 + popCount) % popCount);
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  applyPopoverItem(popIdx);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setPopover(null);
+                  return;
+                }
+              }
+              // 输入法正在选字时的回车不算发送
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !composing.current && e.keyCode !== 229) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+          />
+          <input
+            ref={fileInputRef}
+            type="file"
+            hidden
+            multiple
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              for (const f of files) void uploadFile(f);
+              e.target.value = '';
+            }}
+          />
+          <div className="composer-toolbar">
+            <div className="composer-toolbar-left">
+              {!pendingQuestion && (
+                <select
+                  className={`input select composer-style ${style ? 'on' : ''}`}
+                  value={style}
+                  onChange={(e) => setStyle(e.target.value as GroupStyle | '')}
+                  title="给这一个任务指定协同方式（只对交给全组的任务有用，发出去后恢复成项目组的设置）"
+                  aria-label="这个任务的协同方式"
+                >
+                  <option value="">按项目组设置（{styleName(config.style)}）</option>
+                  {choices.map((c) => (
+                    <option key={c.id} value={c.id} disabled={c.disabled}>
+                      这次用：{c.label}
+                      {c.why ? `（${c.why}）` : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                className="icon-btn sm"
+                title="引用项目文件（#）"
+                onClick={() => {
+                  const pos = text.length;
+                  const next = text + (text && !/\s$/.test(text) ? ' #' : '#');
+                  setText(next);
+                  setPopover({ kind: 'file', query: '', startPos: next.length - 1 });
+                  setPopIdx(0);
+                  requestAnimationFrame(() => ref.current?.focus());
+                }}
+              >
+                <Hash size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn sm"
+                title="插入快捷指令模板（/）"
+                onClick={() => {
+                  setPopover({ kind: 'slash', query: '', startPos: text.length });
+                  setPopIdx(0);
+                  requestAnimationFrame(() => ref.current?.focus());
+                }}
+              >
+                <Slash size={13} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn sm"
+                title="添加图片或文档附件（也可直接 Ctrl+V 贴图）"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {uploading ? <Spinner size={12} /> : <Paperclip size={13} />}
+              </button>
+            </div>
+            <div className="composer-toolbar-right">
+              <span className="composer-shortcut">Enter 发送 · Shift+Enter 换行</span>
+              <button className="btn primary" onClick={() => void send()} disabled={(!text.trim() && attachments.length === 0) || sending}>
+                {sending ? <Spinner size={14} /> : <SendHorizontal size={14} />}
+                发送
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
       <div className="composer-hint muted small">
-        {!pendingQuestion && (
-          <select
-            className={`input select composer-style ${style ? 'on' : ''}`}
-            value={style}
-            onChange={(e) => setStyle(e.target.value as GroupStyle | '')}
-            title="给这一个任务指定协同方式（只对交给全组的任务有用，发出去后恢复成项目组的设置）"
-            aria-label="这个任务的协同方式"
-          >
-            <option value="">按项目组设置（{styleName(config.style)}）</option>
-            {choices.map((c) => (
-              <option key={c.id} value={c.id} disabled={c.disabled}>
-                这次用：{c.label}
-                {c.why ? `（${c.why}）` : ''}
-              </option>
-            ))}
-          </select>
-        )}
         <span>
-          {style && mentioned && !pendingQuestion ? <span className="warn-text">@ 了成员：只让他回复，用不上指定的协同方式。</span> : hint} · Enter 发送，Shift + Enter 换行
+          {style && mentioned && !pendingQuestion ? <span className="warn-text">@ 了成员：只让他回复，用不上指定的协同方式。</span> : hint}
           {summary.queued > 0 ? ` · 还有 ${summary.queued} 条排队` : ''}
         </span>
       </div>
@@ -891,6 +1474,15 @@ function GroupSide({
   coordId,
   whoOf,
   onReport,
+  sideTab,
+  onSideTab,
+  wbMeta,
+  budget,
+  cage,
+  onRefreshCage,
+  onOpenCageView,
+  onOpenPolicy,
+  onInsertPrompt,
 }: {
   view: RunView;
   config: GroupConfig;
@@ -899,6 +1491,15 @@ function GroupSide({
   coordId?: string;
   whoOf: (t: TurnView) => string;
   onReport: () => void;
+  sideTab: WbSideTab;
+  onSideTab: (tab: WbSideTab) => void;
+  wbMeta?: WorkbenchGroupMeta;
+  budget?: BudgetStatus;
+  cage?: CageNodeStatus;
+  onRefreshCage: () => void;
+  onOpenCageView: (view: 'collab' | 'accounts' | 'storage', dir?: string) => void;
+  onOpenPolicy: () => void;
+  onInsertPrompt: (text: string) => void;
 }) {
   const meta = useAgentMeta();
   const employees = useStore((s) => s.employees);
@@ -929,28 +1530,177 @@ function GroupSide({
 
   return (
     <aside className="run-side group-side">
-      <div className="side-section">
-        <div className="side-title">实时状态</div>
-        {view.openTask ? (
-          <div className="now-task">
-            <div className="now-task-title">
-              {view.openTask.kind === 'direct' ? '直接对话' : '正在做'}：{view.openTask.title}
-            </div>
-            <div className="muted small">已经 {fmtDuration(now - view.openTask.startTs)}</div>
-          </div>
-        ) : (
-          <div className="muted small">空闲。发一条消息开始干活。</div>
-        )}
-        {running.map((t) => (
-          <NowRow key={t.turnId} turn={t} who={whoOf(t)} now={now} />
+      <div className="wb-side-tabs" role="tablist" aria-label="右栏视图">
+        {WB_SIDE_TABS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            role="tab"
+            aria-selected={sideTab === id}
+            className={`wb-side-tab ${sideTab === id ? 'active' : ''}`}
+            onClick={() => onSideTab(id)}
+          >
+            <Icon size={13} />
+            <span>{label}</span>
+          </button>
         ))}
-        {summary.status === 'waiting' && (
-          <div className="now-wait">
-            <Hand size={13} /> 在等你回复
-          </div>
-        )}
-        {summary.queued > 0 && <div className="muted small">还有 {summary.queued} 条消息排队</div>}
       </div>
+
+      {sideTab === 'diff' ? (
+        <DiffCheckpointPanel groupId={view.id} cwd={config.cwd} onInsertPrompt={onInsertPrompt} />
+      ) : sideTab === 'artifacts' ? (
+        <ArtifactsPreviewPanel groupId={view.id} refreshKey={view.lastSeq} />
+      ) : sideTab === 'docs' ? (
+        <DocSearchPanel cwd={config.cwd} onInsertPrompt={onInsertPrompt} />
+      ) : (
+        <>
+          <div className="side-section">
+            <div className="side-title">实时状态</div>
+            {view.openTask ? (
+              <div className="now-task">
+                <div className="now-task-title">
+                  {view.openTask.kind === 'direct' ? '直接对话' : '正在做'}：{view.openTask.title}
+                </div>
+                <div className="muted small">已经 {fmtDuration(now - view.openTask.startTs)}</div>
+              </div>
+            ) : (
+              <div className="muted small">空闲。发一条消息开始干活。</div>
+            )}
+            {running.map((t) => (
+              <NowRow key={t.turnId} turn={t} who={whoOf(t)} now={now} />
+            ))}
+            {summary.status === 'waiting' && (
+              <div className="now-wait">
+                <Hand size={13} /> 在等你回复
+              </div>
+            )}
+            {summary.queued > 0 && <div className="muted small">还有 {summary.queued} 条消息排队</div>}
+          </div>
+
+          <div className="side-section">
+            <div className="side-title side-title-row">
+              <span>治理与护栏</span>
+              <button className="link small" onClick={onOpenPolicy}>
+                配置
+              </button>
+            </div>
+            <div className="wb-gov-chips">
+              <span className="chip">{wbMeta?.projectKind === 'research' ? '科研文档' : wbMeta?.projectKind === 'coding' ? '编程开发' : '形态未指定'}</span>
+              <span className={`chip ${wbMeta?.budget?.enabled ? (budget?.state === 'exceeded' ? 'bad' : budget?.state === 'warn' ? 'warn' : 'ok') : ''}`}>
+                {wbMeta?.budget?.enabled ? `预算上限 ${budgetCapText(wbMeta.budget)}` : '预算不限'}
+              </span>
+              {wbMeta?.guardrail && wbMeta.guardrail.enabled === false ? (
+                <span className="chip">护栏已关</span>
+              ) : (
+                <>
+                  {wbMeta?.guardrail && <span className="chip ok">护栏已开</span>}
+                  {wbMeta?.guardrail?.mode && wbMeta.guardrail.mode !== 'standard' && (
+                    <span className="chip cx-complex">
+                      {wbMeta.guardrail.mode === 'docs_only' ? '仅改文档' : wbMeta.guardrail.mode === 'code_and_test' ? '代码+白名单命令' : '严格确认'}
+                    </span>
+                  )}
+                  {wbMeta?.guardrail?.blockDelete && <span className="chip warn">删文件要确认</span>}
+                </>
+              )}
+            </div>
+          </div>
+
+          {cage?.available && (
+            <div className="side-section">
+              <div className="side-title side-title-row">
+                <span>Claude Cage 节点</span>
+                <span className="row">
+                  <button className="link small" onClick={onRefreshCage} title="立即实测 Cage 最新状态">
+                    <RefreshCw size={11} /> 刷新
+                  </button>
+                  <button className="link small" onClick={() => onOpenCageView('collab', config.cwd)} title="打开 Claude Cage 协同控制台">
+                    打开 <ExternalLink size={11} />
+                  </button>
+                </span>
+              </div>
+              <div className="wb-gov-chips">
+                {!cage.enrolled ? (
+                  <span className="chip warn">目录未授权</span>
+                ) : cage.mode === 'rw' && cage.localExecAllowed ? (
+                  <span className="chip ok" title={cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : '已授权可写 + 本机算力执行'}>
+                    RW · 本机算力
+                  </span>
+                ) : cage.mode === 'rw' ? (
+                  <span className="chip ok" title={cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : '已授权可写'}>
+                    RW 可写
+                  </span>
+                ) : (
+                  <span className="chip cx-standard" title={cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : '只读挂载'}>
+                    RO 只读
+                  </span>
+                )}
+                {cage.inheritedFrom && (
+                  <span className="chip" title={`继承祖先目录授权：${cage.inheritedFrom}`}>
+                    继承授权
+                  </span>
+                )}
+                {cage.localExecReady && (
+                  <span className="chip ok" title="本机 GPU / 算力代理桥在线">
+                    本机 GPU 就绪
+                  </span>
+                )}
+                {cage.quota?.supported && cage.quota.fiveHourPercent !== undefined && (
+                  <span
+                    className={`chip ${cageQuotaTone(cage.quota.fiveHourPercent)}`}
+                    title={cageResetTooltip('5 小时', cage.quota.fiveHourPercent, cage.quota.fiveHourResetsAt)}
+                  >
+                    5h {Math.round(cage.quota.fiveHourPercent)}%
+                  </span>
+                )}
+                {cage.quota?.supported && cage.quota.sevenDayPercent !== undefined && (
+                  <span
+                    className={`chip ${cageQuotaTone(cage.quota.sevenDayPercent)}`}
+                    title={cageResetTooltip('7 天', cage.quota.sevenDayPercent, cage.quota.sevenDayResetsAt)}
+                  >
+                    7d {Math.round(cage.quota.sevenDayPercent)}%
+                  </span>
+                )}
+                {(() => {
+                  const sb = cageSeatBadge(cage.seat);
+                  return sb ? (
+                    <span className={`chip ${sb.cls}`} title={cage.seat?.holder ? `当前席位：${cage.seat.holder}` : '云端单端互斥席位状态'}>
+                      {sb.label}
+                    </span>
+                  ) : null;
+                })()}
+              </div>
+              {(!cage.enrolled ||
+                cage.loggedIn === false ||
+                (cage.quota?.fiveHourPercent ?? 0) >= 85 ||
+                (cage.seat?.anyBusy && !cage.seat.collabBusy)) && (
+                <div className="wb-gov-chips" style={{ marginTop: 6 }}>
+                  {!cage.enrolled && (
+                    <button className="btn xs primary" onClick={() => onOpenCageView('collab', config.cwd)}>
+                      <ExternalLink size={11} /> 去 Cage 一键授权此目录
+                    </button>
+                  )}
+                  {(cage.loggedIn === false || (cage.quota?.fiveHourPercent ?? 0) >= 85) && (
+                    <button className="btn xs primary" onClick={() => onOpenCageView('accounts')}>
+                      <ExternalLink size={11} /> 去 Cage 登录 / 切副号
+                    </button>
+                  )}
+                  {cage.seat?.anyBusy && !cage.seat.collabBusy && (
+                    <button className="btn xs" onClick={() => onOpenCageView('collab', config.cwd)}>
+                      <ExternalLink size={11} /> 席位被 Cage 占用 · 打开 Cage
+                    </button>
+                  )}
+                </div>
+              )}
+              {(cage.accountName || cage.inheritedFrom) && (
+                <div className="muted small" style={{ marginTop: 4 }}>
+                  {cage.loggedIn === true && (cage.accountName || cage.accountId)
+                    ? `${cage.accountName || cage.accountId}${cage.subscriptionType ? ` (${cage.subscriptionType.toUpperCase()})` : ''}`
+                    : ''}
+                  {cage.loggedIn === true && (cage.accountName || cage.accountId) && cage.inheritedFrom ? ' · ' : ''}
+                  {cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : ''}
+                </div>
+              )}
+            </div>
+          )}
 
       <PlanSide view={view} />
       <BlueprintSide groupId={view.id} blueprint={view.blueprint} hasPlanner={Boolean(config.planner)} writeDocs={Boolean(config.planner?.writeDocs)} />
@@ -1099,6 +1849,8 @@ function GroupSide({
           );
         })}
       </div>
+        </>
+      )}
       {inviting && <InviteDialog groupId={view.id} view={view} config={config} onClose={() => setInviting(false)} />}
     </aside>
   );

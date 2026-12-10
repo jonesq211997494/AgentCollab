@@ -7,8 +7,9 @@
 import spawn from 'cross-spawn';
 import type { ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { joinArgs, quoteArg } from '../../shared/args';
 import { PERMISSION_LABELS } from '../../shared/agents';
@@ -17,7 +18,8 @@ import { OutputLines, type LoginHandle, type LoginResult, type LoginSink } from 
 import { killTree, which } from '../process';
 import { errorMessage, splitArgs, tailLines, truncate } from '../util';
 import { oneLine } from './describe';
-import type { AgentDriver, AgentRunOptions, AgentRunResult } from './types';
+import type { AgentDriver, AgentGuard, AgentImageInput, AgentRunOptions, AgentRunResult } from './types';
+import { checkGuardrail } from '../budget';
 
 export const ACP_PROTOCOL_VERSION = 1;
 const CLIENT_INFO = { name: 'agentcollab', title: 'AgentCollab', version: '0.1.0' };
@@ -389,6 +391,46 @@ export function permits(level: PermissionLevel, acpKind: string, rawInput: unkno
   return EDIT_KINDS.has(acpKind);
 }
 
+/** 许可请求里涉及的文件（ACP 的 locations，加上 rawInput 里常见的路径字段） */
+function pathsOf(raw: unknown, locations: unknown): string[] {
+  const out = new Set<string>();
+  if (Array.isArray(locations)) for (const l of locations) {
+    const p = obj(l).path;
+    if (typeof p === 'string' && p) out.add(p);
+  }
+  const o = obj(raw);
+  for (const k of ['path', 'file_path', 'filePath', 'abs_path', 'absPath', 'source', 'destination', 'old_path', 'new_path']) {
+    const v = o[k];
+    if (typeof v === 'string' && v) out.add(v);
+  }
+  if (Array.isArray(o.paths)) for (const v of o.paths) if (typeof v === 'string' && v) out.add(v);
+  return [...out];
+}
+
+/**
+ * 安全护栏要不要拦下 ACP agent 的这个操作（返回原因，不拦返回 undefined）：
+ * 出项目目录、碰「不许碰」的文件、「仅文档」下改别的文件、删文件（要确认，当场没法问你）、
+ * git push 和要你确认的命令、白名单模式下名单外的命令。严格模式的改动放行，做完这一步再问你保留还是撤销
+ */
+export function guardBlocks(guard: AgentGuard | undefined, acpKind: string, rawInput: unknown, locations: unknown, cwd: string): string | undefined {
+  if (!guard) return undefined;
+  const p = guard.policy;
+  if (acpKind === 'execute') {
+    const cmd = commandOf(rawInput);
+    if (!cmd) return undefined;
+    const r = checkGuardrail(p, { action: 'shell', command: cmd, cwd });
+    return r.allowed ? undefined : (r.reason ?? '安全护栏不允许');
+  }
+  const action = READ_KINDS.has(acpKind) ? 'read' : acpKind === 'delete' ? 'delete' : EDIT_KINDS.has(acpKind) ? 'write' : undefined;
+  if (!action) return undefined;
+  for (const path of pathsOf(rawInput, locations)) {
+    const r = checkGuardrail(p, { action, targetPath: path, cwd });
+    if (r.allowed || r.rule === 'strict_confirm' || (action === 'read' && r.rule === 'allow_glob')) continue;
+    return r.reason ?? '安全护栏不允许';
+  }
+  return undefined;
+}
+
 const KIND_LABEL: Record<string, string> = {
   edit: '修改文件',
   delete: '删除文件',
@@ -400,23 +442,106 @@ const KIND_LABEL: Record<string, string> = {
 
 /**
  * 按权限挑会话模式（各家的模式名不一样，只认常见的名字；没有对应的就保持默认，权限照样由许可请求把关）：
- * 只读 → read-only；可改文件 → acceptEdits / auto-edit / auto / build；完全自主 → bypassPermissions / yolo / full-access。
+ * 只读 → read-only；可改文件 → acceptEdits / auto-edit / auto / build（不越权选 +localExec）；
+ * 完全自主 → acceptEdits+localExec / bypassPermissions / yolo / full-access，找不到时回退到 acceptEdits。
  * 只读不选 plan：有的 agent 在 plan 模式下会以「请批准计划」收尾，而不是直接回答。
  */
 const MODE_PREFERENCE: Record<PermissionLevel, RegExp[]> = {
   read: [/read[-_ ]?only/i],
-  edit: [/accept[-_ ]?edits/i, /auto[-_ ]?edit/i, /^auto$/i, /^build$/i],
-  full: [/bypass/i, /yolo/i, /full[-_ ]?access/i, /dangerous/i],
+  edit: [/^accept[-_ ]?edits$/i, /accept[-_ ]?edits/i, /auto[-_ ]?edit/i, /^auto$/i, /^build$/i],
+  full: [
+    /^accept[-_ ]?edits\+local[-_ ]?exec$/i,
+    /local[-_ ]?exec/i,
+    /bypass/i,
+    /yolo/i,
+    /full[-_ ]?access/i,
+    /dangerous/i,
+    /^accept[-_ ]?edits$/i,
+    /accept[-_ ]?edits/i,
+    /auto[-_ ]?edit/i,
+    /^auto$/i,
+    /^build$/i,
+  ],
 };
+
+const isLocalExecMode = (x: Obj): boolean => /local[-_ ]?exec/i.test(str(x.id) ?? '') || /local[-_ ]?exec/i.test(str(x.name) ?? '');
 
 export function pickMode(modes: unknown, level: PermissionLevel): { id: string; name: string } | undefined {
   const m = obj(modes);
   const available = (Array.isArray(m.availableModes) ? m.availableModes : []).map(obj);
   for (const re of MODE_PREFERENCE[level]) {
-    const hit = available.find((x) => re.test(str(x.id) ?? '') || re.test(str(x.name) ?? ''));
+    const hit = available.find((x) => {
+      if (level === 'edit' && isLocalExecMode(x)) return false;
+      return re.test(str(x.id) ?? '') || re.test(str(x.name) ?? '');
+    });
     if (hit && str(hit.id)) return { id: str(hit.id)!, name: str(hit.name) ?? str(hit.id)! };
   }
   return undefined;
+}
+
+export type AcpPromptBlock = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+
+const MAX_ACP_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_ACP_IMAGES = 8;
+const ATTACHMENT_IMAGE_RE = /^\s*-\s*图片\s+[^:\r\n]+:\s*`([^`\r\n]+)`\s*$/gm;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+function sniffImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6) {
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') return 'image/gif';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+/** 构造 ACP session/prompt 内容块；无有效图片时保持单文本块以兼容既有行为 */
+export async function buildAcpPromptBlocks(prompt: string, images?: AgentImageInput[]): Promise<AcpPromptBlock[]> {
+  const candidates: string[] = [];
+  for (const item of images ?? []) {
+    const p = typeof item === 'string' ? item.trim() : item?.path?.trim();
+    if (p) candidates.push(p);
+  }
+  if (prompt.includes('[附件]')) {
+    ATTACHMENT_IMAGE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ATTACHMENT_IMAGE_RE.exec(prompt)) !== null) {
+      const p = m[1]?.trim();
+      if (p && IMAGE_EXT_RE.test(p) && /[\\/]attachments[\\/]/i.test(p)) candidates.push(p);
+    }
+  }
+  if (candidates.length === 0) return [{ type: 'text', text: prompt }];
+
+  const seen = new Set<string>();
+  const blocks: AcpPromptBlock[] = [{ type: 'text', text: prompt }];
+  for (const rawPath of candidates) {
+    if (blocks.length - 1 >= MAX_ACP_IMAGES) break;
+    if (!rawPath || /^(?:\\\\|\/\/)/.test(rawPath)) continue;
+    const resolved = resolve(rawPath);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const info = await stat(resolved);
+      if (!info.isFile() || info.size <= 0 || info.size > MAX_ACP_IMAGE_BYTES) continue;
+      const buf = await readFile(resolved);
+      if (buf.length <= 0 || buf.length > MAX_ACP_IMAGE_BYTES) continue;
+      const mimeType = sniffImageMime(buf);
+      if (!mimeType) continue;
+      blocks.push({ type: 'image', data: buf.toString('base64'), mimeType });
+    } catch {
+      /* 忽略不可读或已删除的图片 */
+    }
+  }
+  return blocks;
 }
 
 interface ModelChoice {
@@ -540,6 +665,7 @@ interface ToolState {
 export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<AgentRunResult> {
   if (o.signal.aborted) return { ok: false, text: '', cancelled: true, error: '已取消' };
   const env = { ...o.env, ...(def.env ?? {}) };
+  const scope = o.pinnedMember ? { _meta: { 'cage/group': o.pinnedMember.groupId, 'cage/member': o.pinnedMember.memberId } } : {};
   const command = commandFor(def, o.settings);
   const resolved = which(command, env);
   if (!resolved) return { ok: false, text: '', error: `找不到命令 ${command}。请在「设置 → Agent 管理」检查 ${def.name} 的启动命令。` };
@@ -651,11 +777,15 @@ export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<A
     const prev = tools.get(str(tc.toolCallId) ?? '');
     const acpKind = str(tc.kind) ?? prev?.acpKind ?? 'other';
     const title = str(tc.title) ?? prev?.title ?? acpKind;
-    const allow = permits(o.permission, acpKind, tc.rawInput ?? prev?.rawInput, o.allowCommands);
+    const raw = tc.rawInput ?? prev?.rawInput;
+    const blocked = guardBlocks(o.guard, acpKind, raw, tc.locations, o.cwd);
+    const allow = !blocked && permits(o.permission, acpKind, raw, o.allowCommands);
     const options = (Array.isArray(params.options) ? params.options : []).map(obj);
     const pick = (kinds: string[]) => kinds.map((k) => options.find((x) => x.kind === k)).find(Boolean);
+    // 只放行、拒绝这一次（下次同类操作还要来问，护栏好接着判断）
     const choice = allow ? pick(['allow_once', 'allow_always']) : pick(['reject_once', 'reject_always']);
-    if (!allow) log(`没有允许「${oneLine(title, 80)}」：${PERMISSION_LABELS[o.permission]}权限下不能${KIND_LABEL[acpKind] ?? '做这类操作'}`);
+    if (blocked) log(`安全护栏拦下了「${oneLine(title, 80)}」：${blocked.replace(/[。.]$/, '')}`);
+    else if (!allow) log(`没有允许「${oneLine(title, 80)}」：${PERMISSION_LABELS[o.permission]}权限下不能${KIND_LABEL[acpKind] ?? '做这类操作'}`);
     if (!choice || !str(choice.optionId)) return { outcome: { outcome: 'cancelled' } };
     return { outcome: { outcome: 'selected', optionId: str(choice.optionId) } };
   });
@@ -675,7 +805,7 @@ export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<A
       replaying = true;
       try {
         session = obj(
-          await conn.request(canResume ? 'session/resume' : 'session/load', { sessionId: o.resumeSessionId, cwd: o.cwd, mcpServers: [] }, SESSION_TIMEOUT),
+          await conn.request(canResume ? 'session/resume' : 'session/load', { sessionId: o.resumeSessionId, cwd: o.cwd, mcpServers: [], ...scope }, SESSION_TIMEOUT),
         );
       } finally {
         replaying = false;
@@ -686,7 +816,7 @@ export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<A
       segment = '';
       tools.clear();
     } else {
-      session = obj(await conn.request('session/new', { cwd: o.cwd, mcpServers: [] }, SESSION_TIMEOUT));
+      session = obj(await conn.request('session/new', { cwd: o.cwd, mcpServers: [], ...scope }, SESSION_TIMEOUT));
       sessionId = str(session.sessionId);
       if (!sessionId) throw new Error(`${def.name} 没有返回会话编号`);
     }
@@ -698,8 +828,9 @@ export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<A
     }
     if (o.model) await applyModel(conn, sessionId, o.model, session, (t) => log(t));
 
+    const promptBlocks = obj(caps.promptCapabilities).image !== false ? await buildAcpPromptBlocks(o.prompt, o.images) : [{ type: 'text' as const, text: o.prompt }];
     prompting = true;
-    const res = obj(await conn.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: o.prompt }] }));
+    const res = obj(await conn.request('session/prompt', { sessionId, prompt: promptBlocks }));
     prompting = false;
     const stopReason = str(res.stopReason) ?? 'end_turn';
     const text = (segment.trim() ? segment : full).trim();
@@ -752,6 +883,26 @@ export async function detectAcp(def: CustomAgentDef, baseEnv: NodeJS.ProcessEnv,
     };
     if (init.protocolVersion !== ACP_PROTOCOL_VERSION) {
       return { ...base, broken: true, installed: false, detail: `协议版本不兼容：它用的是 ACP v${String(init.protocolVersion)}，AgentCollab 支持 v${ACP_PROTOCOL_VERSION}` };
+    }
+    const cageAuth = obj(obj(init._meta).cageAuth);
+    if (typeof cageAuth.loggedIn === 'boolean') {
+      const accName = str(cageAuth.activeName) || str(cageAuth.activeId) || '默认主号';
+      const sub = str(cageAuth.subscriptionType)?.toUpperCase();
+      const email = str(cageAuth.email);
+      const shared = cageAuth.sharedHistory === true ? ' · 上下文全局共享' : '';
+      if (cageAuth.loggedIn) {
+        const metaPart = [sub, email].filter(Boolean).join(' · ');
+        return {
+          ...base,
+          loggedIn: true,
+          detail: `云端 Cage 已登录 · ${accName}${metaPart ? ` (${metaPart})` : ''}${shared}`,
+        };
+      }
+      return {
+        ...base,
+        loggedIn: false,
+        detail: `云端 Cage Claude CLI 尚未登录（当前账号：${accName}）· 请在 Claude Cage 左侧「Claude 账号」完成登录`,
+      };
     }
     try {
       await conn.request('session/new', { cwd: dir, mcpServers: [] }, 45_000);

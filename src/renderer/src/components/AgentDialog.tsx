@@ -1,13 +1,15 @@
 // 「添加 agent」对话框：本机（原生适配的三家 + 本机已经装好的 ACP agent，没装的可以一键安装）、ACP 目录、手动填写。
 // 修改已添加的 ACP / 命令行 agent 也用这里的表单。
-import { CircleAlert, Download, ExternalLink, RefreshCw, Search } from 'lucide-react';
+import { CircleAlert, Download, ExternalLink, RefreshCw, Search, Shield } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { agentColor, agentInitials, BUILTIN_AGENTS } from '../../../shared/agents';
 import { formatEnvLines, joinArgs, parseEnvLines, splitArgs } from '../../../shared/args';
 import { NATIVE_AGENT_IDS, type AcpRegistryAgent, type CustomAgentDef, type CustomAgentInput, type NativeAgentId, type PermissionLevel } from '../../../shared/types';
+import type { CageNodeStatus } from '../../../shared/workbench';
 import { bridge, cleanError } from '../api';
 import {
   addAgent,
+  addCageClaudeAgent,
   addNativeAgents,
   closeAddAgent,
   installNativeAgent,
@@ -20,6 +22,7 @@ import {
   type AddAgentTab,
   type InstallState,
 } from '../store';
+import { wbGetCageStatus, wbOpenCageView } from '../workbenchApi';
 import { AgentAvatar, Avatar, Modal, Spinner } from './ui';
 
 const TABS: { key: AddAgentTab; label: string }[] = [
@@ -78,19 +81,75 @@ export function InstallLog({ state }: { state: InstallState }) {
 
 // ---------------- 本机 ----------------
 
+function cageQuotaTone(pct: number): 'ok' | 'warn' | 'bad' {
+  if (pct >= 90) return 'bad';
+  if (pct >= 75) return 'warn';
+  return 'ok';
+}
+
+function cageResetTooltip(label: string, pct: number, resetsAt?: string): string {
+  const base = `${label} 额度已用 ${Math.round(pct)}%`;
+  if (!resetsAt) return base;
+  const d = new Date(resetsAt);
+  const fmt = Number.isNaN(d.getTime())
+    ? resetsAt
+    : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return `${base} · 重置：${fmt}`;
+}
+
+function cageSeatPill(seat?: CageNodeStatus['seat']): { label: string; cls: 'ok' | 'warn' | 'cx-standard' } | undefined {
+  if (!seat) return undefined;
+  if (!seat.anyBusy) return { label: '席位空闲', cls: 'ok' };
+  if (seat.collabBusy) return { label: '协同运行中', cls: 'cx-standard' };
+  if (seat.ptyClaudeBusy) return { label: '终端占用', cls: 'warn' };
+  if (seat.desktopRunning) return { label: '桌面版占用', cls: 'warn' };
+  if (seat.localVmActive) return { label: '本地 VM 占用', cls: 'warn' };
+  return { label: seat.holder ? `${seat.holder}占用` : '席位占用', cls: 'warn' };
+}
+
 function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrowse: () => void }) {
   const natives = useStore((s) => s.natives);
   const nativesLoading = useStore((s) => s.nativesLoading);
   const registry = useStore((s) => s.registry);
   const registryLoading = useStore((s) => s.registryLoading);
   const installs = useStore((s) => s.installs);
+  const customAgents = useStore((s) => s.settings?.customAgents ?? []);
+  const [cage, setCage] = useState<CageNodeStatus>();
   const [adding, setAdding] = useState<string>();
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   useEffect(() => {
     void scanNatives(false);
     void loadRegistry(false);
+    void wbGetCageStatus(undefined, false)
+      .then((c) => {
+        setCage(c);
+        return wbGetCageStatus(undefined, true);
+      })
+      .then(setCage)
+      .catch(() => undefined);
   }, []);
+
+  const cageAdded = Boolean(
+    cage?.addedAgentId ||
+      customAgents.some((a) => a.kind === 'acp' && [a.id, a.name, a.command, ...a.args].some((s) => /(?:^|[^a-z0-9])cage(?:$|[^a-z0-9])/i.test(s))),
+  );
+  const addCage = () =>
+    run('cage-claude', async () => {
+      const def = await addCageClaudeAgent(cage?.acpScriptPath, cage?.acpCommand);
+      toast(`已一键添加 ${def.name}`, 'success', { detail: '正在检测 Cage ACP 握手连接…' });
+      void wbGetCageStatus().then(setCage).catch(() => undefined);
+    });
+  const openCageAccounts = async () => {
+    try {
+      const res = await wbOpenCageView('accounts');
+      if (!res.ok) toast(res.error || '未能打开 Claude Cage', 'warn');
+    } catch (e) {
+      toast(`打开 Claude Cage 失败：${cleanError(e)}`, 'error');
+    }
+  };
+  const cageSeat = cageSeatPill(cage?.seat);
+  const cageNeedsAuthOrQuota = cage?.loggedIn === false || (cage?.quota?.fiveHourPercent ?? 0) >= 80;
 
   const addable = (natives ?? []).filter((n) => n.status.installed && !n.added).map((n) => n.id);
   const localAcp = (registry?.agents ?? []).filter((a) => a.local && !a.builtin);
@@ -221,6 +280,105 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
         })}
       </div>
       <p className="muted small">一键安装运行上面那条 npm 命令（需要 Node.js），装好后自动添加。之后在卡片上点「登录与 API」登录一次，或者填 API Key。</p>
+
+      <div className="section-head">
+        <h3>云端隔离防封（Claude Cage）</h3>
+        <span className="muted small">通过本机 Claude Cage 接入东京 VPS 轨道 1 里的 Claude Code，本机零代理、零凭据</span>
+      </div>
+      <div className="registry-list">
+        <div className="registry-item" data-cage-card="true">
+          <Avatar color="#c96442" short="CC" size={34} />
+          <div className="registry-main">
+            <div className="registry-name">
+              Cage-Claude
+              <span className="chip on">ACP</span>
+              <span className="chip">云端防封</span>
+              {cage?.loggedIn === true && (
+                <span className="chip on">
+                  已登录{cage.subscriptionType ? ` · ${cage.subscriptionType.toUpperCase()}` : ''}
+                </span>
+              )}
+              {cage?.loggedIn === false && <span className="chip warn">未登录</span>}
+              {cage?.connected && <span className="chip on">后台挂载在线</span>}
+              {cage?.quota?.supported && cage.quota.fiveHourPercent !== undefined && (
+                <span
+                  className={`chip ${cageQuotaTone(cage.quota.fiveHourPercent)}`}
+                  title={cageResetTooltip('5 小时', cage.quota.fiveHourPercent, cage.quota.fiveHourResetsAt)}
+                >
+                  5h {Math.round(cage.quota.fiveHourPercent)}%
+                </span>
+              )}
+              {cage?.quota?.supported && cage.quota.sevenDayPercent !== undefined && (
+                <span
+                  className={`chip ${cageQuotaTone(cage.quota.sevenDayPercent)}`}
+                  title={cageResetTooltip('7 天', cage.quota.sevenDayPercent, cage.quota.sevenDayResetsAt)}
+                >
+                  7d {Math.round(cage.quota.sevenDayPercent)}%
+                </span>
+              )}
+              {cageSeat && (
+                <span className={`chip ${cageSeat.cls}`} title={cage?.seat?.holder ? `当前席位：${cage.seat.holder}` : '云端单端互斥席位状态'}>
+                  {cageSeat.label}
+                </span>
+              )}
+              {cage?.localExecReady && (
+                <span className="chip ok" title="本机算力桥在线，已授权 RW + 本机算力的项目可调用本机 GPU/工具">
+                  本机 GPU 就绪
+                </span>
+              )}
+            </div>
+            <div className="registry-desc small">
+              {cage?.acpScriptPath ? (
+                <>
+                  <span className="state-text on">已自动检测到 Claude Cage</span>
+                  {cage.loggedIn === true && (
+                    <span className="muted">
+                      {` · ${cage.accountName || cage.accountId || '默认主号'}${cage.accountEmail ? ` (${cage.accountEmail})` : ''}`}
+                    </span>
+                  )}
+                  {cage.loggedIn === false && <span className="warn-text"> · 云端 Claude CLI 尚未登录（请在 Claude Cage「Claude 账号」中登录）</span>}
+                  {cage.loggedIn === undefined && <span className="muted"> · 添加后即可在已授权项目目录里直接 @Cage-Claude（支持多账号全局共享上下文）</span>}
+                </>
+              ) : (
+                <span className="muted">未自动检测到本地 cage-acp.mjs（请先启动一次 Claude Cage，或在「手动添加」中填写路径）</span>
+              )}
+            </div>
+            {(cage?.available || cage?.acpScriptPath) && (
+              <div className="registry-meta small">
+                <button
+                  type="button"
+                  className={cageNeedsAuthOrQuota ? 'btn xs primary' : 'link small'}
+                  onClick={() => void openCageAccounts()}
+                  title="在 Claude Cage 中查看实时配额、登录或切换副号"
+                >
+                  打开 Cage 账号/额度 <ExternalLink size={11} />
+                </button>
+              </div>
+            )}
+            {cage?.acpScriptPath && (
+              <code className="registry-hint">
+                {joinArgs([cage.acpCommand || 'node', cage.acpScriptPath])}
+              </code>
+            )}
+            {errors['cage-claude'] && <div className="danger small pre">{errors['cage-claude']}</div>}
+          </div>
+          <div className="registry-action">
+            {cageAdded ? (
+              <span className="state on">已添加</span>
+            ) : (
+              <button
+                className="btn sm primary"
+                disabled={Boolean(adding) || !cage?.acpScriptPath}
+                onClick={() => void addCage()}
+                title={cage?.acpScriptPath ? '自动填入启动命令与 CAGE_PINNED_MEMBER=1 并立即添加' : '请先启动 Claude Cage 以便自动发现路径'}
+              >
+                {adding === 'cage-claude' ? <Spinner size={13} /> : <Shield size={13} />}
+                一键添加
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
 
       <div className="section-head">
         <h3>本机找到的其他 agent</h3>
@@ -483,8 +641,26 @@ function AgentForm({ def, onDone, setBusy }: { def?: CustomAgentDef; onDone: () 
   const [f, setF] = useState<FormState>(() => toForm(def));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [cage, setCage] = useState<CageNodeStatus>();
   const set = (patch: Partial<FormState>) => setF((x) => ({ ...x, ...patch }));
   const fromRegistry = Boolean(def?.registry);
+
+  useEffect(() => {
+    if (!def) void wbGetCageStatus().then(setCage).catch(() => undefined);
+  }, [def]);
+
+  const fillCagePreset = () => {
+    if (!cage?.acpScriptPath) return;
+    set({
+      kind: 'acp',
+      name: 'Cage-Claude',
+      commandLine: joinArgs([cage.acpCommand || 'node', cage.acpScriptPath]),
+      env: 'CAGE_PINNED_MEMBER=1',
+      description: '通过 Claude Cage 云端轨道 1 隔离环境接入 Claude Code（支持全局共享上下文、RO/RW 目录防封管控）',
+      login: '在 Claude Cage 左侧「Claude 账号」中一键登录与切换多账号',
+    });
+    toast('已自动填入 Cage-Claude 配置，点下方「添加」即可保存', 'info');
+  };
 
   const submit = async () => {
     setError('');
@@ -525,6 +701,15 @@ function AgentForm({ def, onDone, setBusy }: { def?: CustomAgentDef; onDone: () 
       }}
     >
       <div className="field">
+        {!def && cage?.acpScriptPath && !cage.addedAgentId && (
+          <div className="banner info" style={{ marginBottom: 10, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <span className="small">检测到本机 Claude Cage，可直接填入 ACP 配置，无需手动输入路径与环境变量。</span>
+            <button type="button" className="btn sm primary" onClick={fillCagePreset}>
+              <Shield size={13} />
+              一键填入 Cage-Claude
+            </button>
+          </div>
+        )}
         <span className="field-label">接入方式</span>
         <div className="seg">
           <button type="button" className={`seg-btn ${f.kind === 'acp' ? 'active' : ''}`} onClick={() => set({ kind: 'acp' })}>

@@ -165,13 +165,13 @@ let groupId;
 try {
   await launch();
 
-  // ---------- 切换栏：CEO、项目组、员工、用量；协同、CLI、错误记忆收进了设置 ----------
+  // ---------- 切换栏：CEO、待办、项目组、员工、用量、速搜；协同、CLI、错误记忆、定时巡检、远程与微信收进了设置 ----------
   const railLabels = await page.locator('nav.rail .rail-btn').evaluateAll((els) => els.map((b) => b.querySelector('span')?.textContent ?? ''));
-  check('切换栏：CEO、项目组、员工、用量，设置在最下面', railLabels.join('、') === 'CEO、项目组、员工、用量、设置', railLabels.join('、'));
+  check('切换栏：CEO、待办、项目组、员工、用量、速搜，设置在最下面', railLabels.join('、') === 'CEO、待办、项目组、员工、用量、速搜、设置', railLabels.join('、'));
   check('一打开是「项目组」栏', (await page.locator('.rail-btn.active').innerText()).includes('项目组'));
   await rail('设置').click();
   const tabs = (await page.locator('.hub-tab').allInnerTexts()).map((t) => t.replace(/\d+\+?$/, '').trim());
-  check('协同运行、CLI 窗口、错误记忆都在设置的分页里', tabs.join('、') === '常规、Agent 管理、协同运行、CLI 窗口、错误记忆', tabs.join('、'));
+  check('协同运行、CLI 窗口、错误记忆、定时巡检、远程与微信都在设置的分页里', tabs.join('、') === '常规、Agent 管理、协同运行、CLI 窗口、错误记忆、定时巡检、远程与微信', tabs.join('、'));
   await page.locator('.hub-tab:has-text("协同运行")').click();
   check('窗口标题跟着设置的分页', (await page.title()) === 'AgentCollab · 设置 · 协同运行', await page.title());
   // 长表单不会把整个窗口撑高

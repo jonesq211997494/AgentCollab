@@ -179,16 +179,35 @@ export const claudeSpec: CliSpec = {
     const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (o.model) a.push('--model', o.model);
     if (o.resumeSessionId) a.push('--resume', o.resumeSessionId);
+    const g = o.guard;
+    const bash = (c: string) => [`Bash(${c})`, `Bash(${c} *)`];
+    const allow: string[] = [];
+    const deny: string[] = [];
     if (o.permission === 'read') {
       // dontAsk：需要审批的操作一律拒绝；同时直接移除写文件工具
-      a.push('--permission-mode', 'dontAsk', '--disallowedTools', 'Edit,Write,NotebookEdit');
-    } else if (o.permission === 'edit') {
+      a.push('--permission-mode', 'dontAsk');
+      deny.push('Edit', 'Write', 'NotebookEdit');
+    } else if (o.permission === 'edit' || g?.noBypass) {
+      // 有安全护栏时「完全自主」也不用 --dangerously-skip-permissions：改文件自动同意（只限项目目录里，
+      // 目录外的要审批，-p 模式下没人审批就是拒绝），命令照护栏放行
       a.push('--permission-mode', 'acceptEdits');
-      const allowed = (o.allowCommands ?? []).filter(Boolean).flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]);
-      if (allowed.length) a.push('--allowedTools', allowed.join(','));
+      const cmds = (o.allowCommands ?? []).filter(Boolean);
+      if (o.permission === 'full') {
+        if (g?.onlyCommands) cmds.push(...g.onlyCommands);
+        else allow.push('Bash');
+        allow.push('WebFetch', 'WebSearch');
+      }
+      allow.push(...cmds.flatMap(bash));
     } else {
       a.push('--dangerously-skip-permissions');
     }
+    if (g) {
+      // 禁止的规则优先于允许的：git push、要你确认的命令、不许碰的文件
+      deny.push(...g.denyCommands.flatMap(bash));
+      deny.push(...g.policy.denyGlobs.flatMap((p) => [`Read(${p})`, `Edit(${p})`]));
+    }
+    if (allow.length) a.push('--allowedTools', allow.join(','));
+    if (deny.length) a.push('--disallowedTools', deny.join(','));
     return [...a, ...extra];
   },
   createParser: createClaudeParser,

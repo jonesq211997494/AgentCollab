@@ -186,7 +186,8 @@ export async function runDirect(rt: GroupRuntime, ctx: RunContext, msg: PendingM
   let lastError = '';
   for (const pid of msg.mentions) {
     ctx.throwIfCancelled();
-    const t = await memberTurn(rt, ctx, pid, { kind: 'direct', text: msg.text });
+    // 随消息带的目录规则也交给他（不显示在你的消息里）
+    const t = await memberTurn(rt, ctx, pid, { kind: 'direct', text: msg.context ? `${msg.text}\n\n${msg.context}` : msg.text });
     if (t.ok) ok++;
     else lastError = t.error ?? '';
   }

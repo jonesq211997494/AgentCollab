@@ -27,6 +27,7 @@ import { CHOOSER_PID, CHOOSER_TITLE, GROWTH_PID_PREFIX, staffLine } from '../../
 import type {
   AgentId,
   AgentStatus,
+  AskOption,
   GroupBlueprint,
   GroupConfig,
   GroupEvent,
@@ -37,6 +38,7 @@ import type {
   GroupStyle,
   GroupSummary,
   GroupTaskState,
+  MessageSource,
   ModeId,
   ParticipantConfig,
   PushMessage,
@@ -44,7 +46,9 @@ import type {
   TaskStyle,
 } from '../../shared/types';
 import type { AgentDriver } from '../agents/types';
-import { RunContext, type AccountHooks } from '../engine/context';
+import { RunContext, type AccountHooks, type TurnHooks, type TurnInfo } from '../engine/context';
+import { FileGuard, agentGuard, changeLines, guardPromptNote } from '../guard';
+import type { BudgetStatus, GuardrailPolicy, WorkbenchGroupMeta } from '../../shared/workbench';
 import { mergeDelta } from '../engine/events';
 import { inspectRepo } from '../git';
 import { MODE_RUNNERS } from '../modes';
@@ -84,6 +88,22 @@ export interface GroupHost {
   knownAgent(id: AgentId): boolean;
   nameOf(id: AgentId): string;
   flushMs: number;
+  /** 工作台策略（预算熔断、安全护栏、项目形态）：项目组设置了才有 */
+  policies?(groupId: string): GroupPolicies | undefined;
+}
+
+/** 项目组的工作台策略（每一步现取，任务中途改了设置下一步就生效） */
+export interface GroupPolicies {
+  /** 开了预算熔断：现在用了多少 */
+  budget?: () => BudgetStatus;
+  /** 用到上限时停下来问你（关掉就只提醒） */
+  pauseOnExceed?: boolean;
+  /** 开了安全护栏 */
+  guardrail?: GuardrailPolicy;
+  projectKind?: WorkbenchGroupMeta['projectKind'];
+  /** 不是 git 仓库的文件夹记改动用的影子仓库放哪、被撤销的改动备份到哪 */
+  shadowRoot: string;
+  backupRoot: string;
 }
 
 /** 你发的、还没处理的消息 */
@@ -95,8 +115,24 @@ export interface PendingMsg {
   ts: number;
   /** 你指定这次用的协同方式（只对交给全组的任务有用；不指定就按项目组的设置） */
   style?: GroupStyle;
-  /** 不是你亲自发的：CEO 交给这个组的任务（单独成一个任务，不当作对提问的回复，也不并进正在做的任务） */
-  from?: { kind: 'ceo'; name: string };
+  /** 不是你亲自发的：CEO 交给这个组的任务、定时巡检到点交下来的（单独成一个任务，不当作对提问的回复，也不并进正在做的任务） */
+  from?: MessageSource;
+  /** 随消息交给 agent、不显示在你消息里的内容（匹配到的目录规则） */
+  context?: string;
+  /** 这个任务在哪个文件夹里做（定时巡检的独立 worktree）；不填就是项目组的文件夹 */
+  cwd?: string;
+}
+
+/** agent 看到的消息：你说的话，加上随消息带的目录规则 */
+export function messageForAgents(m: { text: string; context?: string }): string {
+  return m.context ? `${m.text}\n\n${m.context}` : m.text;
+}
+
+/** 发消息时可以附带的：目录规则（给 agent 看、不显示在你的消息里）、这个任务的文件夹 */
+export interface SendExtra {
+  context?: string;
+  rules?: string[];
+  cwd?: string;
 }
 
 interface Job {
@@ -115,6 +151,17 @@ interface Job {
   growth?: TaskGrowth;
   /** CEO 交下来的任务（结果由 CEO 向你汇报，组里不再单独通知你完成没完成） */
   byCeo?: boolean;
+  /** 定时巡检交下来的任务（在自己的文件夹里做；你这时在组里说的话不并进来，等它做完再处理） */
+  byAutomation?: boolean;
+  /** 这个任务在哪个文件夹里做（不是项目组的文件夹时才有） */
+  cwd?: string;
+  /** 预算：提醒过了、你让这个任务超出预算继续做、按你的选择停下了 */
+  budgetWarned?: boolean;
+  budgetOverride?: boolean;
+  budgetStopped?: boolean;
+  /** 安全护栏：每个文件夹一个改动检查；出过问题（比如没装 git）这个任务就不再检查 */
+  guards?: Map<string, FileGuard>;
+  guardBroken?: boolean;
 }
 
 /** CEO 交给项目组的一条消息现在怎么样了 */
@@ -520,17 +567,19 @@ export class GroupRuntime {
         break;
       case 'group.message':
         if (e.from) {
-          // CEO 替你交下来的任务：组里的人看到的是 CEO 说的
-          const who = `${e.from.name} (CEO, on behalf of the user)`;
-          this.conv.push({ who: 'user', name: who, text: e.text, ts: e.ts, msgId: e.msgId });
+          // CEO 替你交下来的任务：组里的人看到的是 CEO 说的；定时巡检：你事先设好、到点交下来的
+          const automation = e.from.kind === 'automation';
+          const who = automation ? `Scheduled check "${e.from.name}" (set up by the user)` : `${e.from.name} (CEO, on behalf of the user)`;
+          const where = e.cwd ? `\n\n(Work in this folder for this task: ${e.cwd})` : '';
+          this.conv.push({ who: 'user', name: who, text: `${messageForAgents(e)}${where}`, ts: e.ts, msgId: e.msgId });
           line(`${who}: ${clip(e.text, 800)}`);
           if (live) {
-            this.preview(`${e.from.name}：${e.text}`);
+            this.preview(automation ? `定时巡检「${e.from.name}」：${e.text}` : `${e.from.name}：${e.text}`);
             this.job?.ov?.addLine(`${who} (in the group): ${clip(e.text, 800)}`);
           }
           break;
         }
-        this.conv.push({ who: 'user', name: 'User', text: e.text, ts: e.ts, msgId: e.msgId });
+        this.conv.push({ who: 'user', name: 'User', text: messageForAgents(e), ts: e.ts, msgId: e.msgId });
         line(`User: ${clip(e.text, 800)}`);
         if (live) {
           this.preview(`你：${e.text}`);
@@ -538,7 +587,7 @@ export class GroupRuntime {
           this.job?.ov?.addLine(`User (in the group): ${clip(e.text, 800)}`);
           // 不是在回答提问、也不只是问汇报员：可能是在纠正团队（任务结束时由监工或记录员判断要不要记成教训）
           const onlyReporter = e.mentions.length > 0 && e.mentions.every((m) => m === REPORTER_PID);
-          if (this.job?.kind === 'task' && !this.replyWaiter && !onlyReporter) this.job.mem?.userInterjected(e.text);
+          if (this.job?.kind === 'task' && !this.job.byAutomation && !this.replyWaiter && !onlyReporter) this.job.mem?.userInterjected(e.text);
         }
         break;
       case 'lessons.used':
@@ -692,9 +741,10 @@ export class GroupRuntime {
   /**
    * 你在组里说话。@ 了汇报员：汇报员回答；@ 了成员：只让他们回复（直接对话）；都没 @：交给全组的任务。
    * 有任务在做时先排队（自主协同的主持会在安排下一步时看到）；主持在等你回答时，这条就是回答。
-   * from：CEO 交下来的任务——不认 @（整个组来做），单独成一个任务。返回这条消息的编号
+   * from：CEO 交下来的任务、定时巡检到点交下来的——不认 @（整个组来做），单独成一个任务。
+   * extra：随消息交给 agent 的目录规则（不显示在你的消息里）、这个任务的文件夹（定时巡检的 worktree）。返回这条消息的编号
    */
-  send(text: string, mentions: string[] = [], style?: GroupStyle | null, from?: { kind: 'ceo'; name: string }): string {
+  send(text: string, mentions: string[] = [], style?: GroupStyle | null, from?: MessageSource, extra: SendExtra = {}): string {
     if (this.disposed) throw new Error('这个项目组已经被删除了');
     const t = String(text ?? '').trim();
     if (!t) throw new Error('消息是空的');
@@ -724,15 +774,31 @@ export class GroupRuntime {
       if (b && b.code !== 'git') throw new Error(b.text);
     }
 
+    const source: MessageSource | undefined = from ? { kind: from.kind === 'automation' ? 'automation' : 'ceo', name: String(from.name ?? '') } : undefined;
+    const context = typeof extra.context === 'string' && extra.context.trim() ? extra.context.trim() : undefined;
+    const rules = Array.isArray(extra.rules) ? extra.rules.filter((r): r is string => typeof r === 'string' && Boolean(r)) : [];
+    const cwd = typeof extra.cwd === 'string' && extra.cwd.trim() ? extra.cwd.trim() : undefined;
     const msg: PendingMsg = {
       msgId: newId('msg'),
       text: t,
       mentions: targets,
       ts: Date.now(),
       ...(want && wholeTeam ? { style: want } : {}),
-      ...(from ? { from: { kind: 'ceo' as const, name: from.name } } : {}),
+      ...(source ? { from: source } : {}),
+      ...(context ? { context } : {}),
+      ...(cwd && wholeTeam ? { cwd } : {}),
     };
-    this.emit({ type: 'group.message', msgId: msg.msgId, text: t, mentions: ids, ...(msg.style ? { style: msg.style } : {}), ...(msg.from ? { from: msg.from } : {}) });
+    this.emit({
+      type: 'group.message',
+      msgId: msg.msgId,
+      text: t,
+      mentions: ids,
+      ...(msg.style ? { style: msg.style } : {}),
+      ...(msg.from ? { from: msg.from } : {}),
+      ...(context ? { context } : {}),
+      ...(context && rules.length ? { rules } : {}),
+      ...(msg.cwd ? { cwd: msg.cwd } : {}),
+    });
     if (toReporter) {
       this.questions.push(t);
       this.schedulePump(0);
@@ -747,17 +813,22 @@ export class GroupRuntime {
     this.pending.push(msg);
     if (this.job) {
       this.touch({ queued: this.pending.length });
-      const absorbs = this.job.kind === 'task' && this.job.cfg.style === 'auto' && !msg.style && !msg.from;
+      const absorbs = this.job.kind === 'task' && this.job.cfg.style === 'auto' && !msg.style && !msg.from && !msg.cwd && !this.job.byAutomation;
       this.emit({ type: 'note', level: 'info', text: absorbs ? '负责人会在安排下一步时看到这条消息。' : '这条消息会在当前的事做完后处理。' });
     } else this.startNext();
     return msg.msgId;
   }
 
-  /** 自主协同：负责人安排下一步之前，把排队的消息拿走（它们已经在组里的记录里了）；指定了协同方式的、CEO 交下来的另起一个任务，不拿 */
+  /**
+   * 自主协同：负责人安排下一步之前，把排队的消息拿走（它们已经在组里的记录里了）；
+   * 指定了协同方式的、CEO 和定时巡检交下来的另起一个任务，不拿；定时巡检的任务在做时你说的话也不拿（等它做完再处理）
+   */
   takePending(): PendingMsg[] {
-    const taken = this.pending.filter((m) => !m.style && !m.from);
+    if (this.job?.byAutomation) return [];
+    const own = (m: PendingMsg) => !m.style && !m.from && !m.cwd;
+    const taken = this.pending.filter(own);
     if (!taken.length) return [];
-    this.pending = this.pending.filter((m) => m.style || m.from);
+    this.pending = this.pending.filter((m) => !own(m));
     this.touch({ queued: this.pending.length });
     return taken;
   }
@@ -791,10 +862,13 @@ export class GroupRuntime {
     }
     const first = this.pending[0];
     let batch: PendingMsg[];
-    if (first.mentions.length) batch = [this.pending.shift()!];
+    // 定时巡检交下来的每条单独成一个任务（各有各的文件夹）
+    if (first.mentions.length || first.from?.kind === 'automation' || first.cwd) batch = [this.pending.shift()!];
     else {
       // 连续几条没 @ 人、协同方式一样（都是你说的，或者都是 CEO 交下来的）的合成一个任务
-      const n = this.pending.findIndex((m) => m.mentions.length > 0 || m.style !== first.style || Boolean(m.from) !== Boolean(first.from));
+      const n = this.pending.findIndex(
+        (m) => m.mentions.length > 0 || m.style !== first.style || m.from?.kind !== first.from?.kind || m.cwd !== first.cwd,
+      );
       batch = this.pending.splice(0, n < 0 ? this.pending.length : n);
     }
     this.startJob(first.mentions.length ? 'direct' : 'task', batch);
@@ -805,8 +879,20 @@ export class GroupRuntime {
     const seq = ++this.record.state.taskSeq;
     const taskId = newId('task');
     const title = firstLine(msgs.map((m) => m.text).join('\n'), 60) || (kind === 'direct' ? '直接对话' : '任务');
-    const byCeo = msgs.some((m) => m.from);
-    const job: Job = { taskId, kind, title, controller: new AbortController(), done: Promise.resolve(), cfg: c, ...(byCeo ? { byCeo } : {}) };
+    const byCeo = msgs.some((m) => m.from?.kind === 'ceo');
+    const byAutomation = msgs.some((m) => m.from?.kind === 'automation');
+    const cwd = kind === 'task' ? msgs[0].cwd : undefined;
+    const job: Job = {
+      taskId,
+      kind,
+      title,
+      controller: new AbortController(),
+      done: Promise.resolve(),
+      cfg: cwd ? { ...c, cwd } : c,
+      ...(byCeo ? { byCeo } : {}),
+      ...(byAutomation ? { byAutomation } : {}),
+      ...(cwd ? { cwd } : {}),
+    };
     this.job = job;
     this.record.state.openTask = { taskId, title, kind };
     this.touch({ status: 'running', queued: this.pending.length });
@@ -832,19 +918,21 @@ export class GroupRuntime {
       if (job.kind === 'direct') {
         const participants = this.groupParticipants(false).filter((p) => msgs[0].mentions.includes(p.id));
         await this.checkAgents(participants);
-        const ctx = await this.context({ taskId: job.taskId, mode: 'group', task: msgs[0].text, participants, prefix, shared: true, signal });
+        const ctx = await this.context({ taskId: job.taskId, mode: 'group', task: messageForAgents(msgs[0]), participants, prefix, shared: true, signal, job });
         await this.memory(ctx, job, msgs);
         await this.staffUp(ctx, job, msgs, true);
         await runDirect(this, ctx, msgs[0]);
       } else {
         // 这次用哪种协同方式：你指定的、项目组定好的，或者（智能选择时）请负责人按这次的要求和组里的人来选
         job.cfg = this.taskConfig(await this.chooseStyle(job, msgs, prefix, signal));
+        // 定时巡检的任务在它自己的文件夹（worktree）里做
+        if (job.cwd) job.cfg = { ...job.cfg, cwd: job.cwd };
         const c = job.cfg;
         if (c.style === 'auto') {
           const participants = this.groupParticipants(true);
           await this.checkAgents([...participants, ...this.oversightParticipants()]);
-          const task = msgs.map((m) => m.text).join('\n\n');
-          const ctx = await this.context({ taskId: job.taskId, mode: 'group', task, participants, prefix, shared: true, signal });
+          const task = msgs.map(messageForAgents).join('\n\n');
+          const ctx = await this.context({ taskId: job.taskId, mode: 'group', task, participants, prefix, shared: !job.cwd, signal, job });
           await this.memory(ctx, job, msgs);
           await this.staffUp(ctx, job, msgs);
           job.ov = await this.oversight(ctx, msgs);
@@ -863,7 +951,7 @@ export class GroupRuntime {
           const participants = this.presetParticipants();
           await this.checkAgents([...participants, ...this.oversightParticipants()]);
           // 预设流程每个任务从头跑（它们的提示词是按一次完整的流程写的），不接着上次的会话
-          const ctx = await this.context({ taskId: job.taskId, mode: style, task: this.presetTask(msgs), participants, prefix, shared: false, signal });
+          const ctx = await this.context({ taskId: job.taskId, mode: style, task: this.presetTask(msgs), participants, prefix, shared: false, signal, job });
           await this.memory(ctx, job, msgs);
           await this.staffUp(ctx, job, msgs);
           job.ov = await this.oversight(ctx, msgs);
@@ -874,6 +962,7 @@ export class GroupRuntime {
       if (e instanceof CancelledError || job.controller.signal.aborted) {
         state = this.closing ? 'interrupted' : 'cancelled';
         if (this.closing) error = 'AgentCollab 在任务进行中被关闭了';
+        else if (job.budgetStopped) error = '预算用完了，按你的选择停下了这个任务';
       }
       else {
         state = 'failed';
@@ -920,7 +1009,8 @@ export class GroupRuntime {
       return { style: want, roles };
     }
     const cands = this.candidates();
-    const git = await inspectRepo(c.cwd)
+    const folder = job.cfg.cwd;
+    const git = await inspectRepo(folder)
       .then((r) => r.isGit && Boolean(r.head))
       .catch(() => undefined);
     const feasible = feasibleStyles(cands, { commands: c.options, git });
@@ -931,14 +1021,14 @@ export class GroupRuntime {
     const lead = c.members.find((m) => m.id === c.coordinator) ?? c.members[0];
     const names = this.names();
     await this.checkAgents([{ id: CHOOSER_PID, role: CHOOSER_TITLE, agent: lead.agent, model: lead.model, permission: 'read' }]);
-    const ctx = await this.context({ taskId: job.taskId, mode: 'group', task: msgs.map((m) => m.text).join('\n\n'), participants: [], prefix: `${prefix}s`, shared: false, signal });
+    const ctx = await this.context({ taskId: job.taskId, mode: 'group', task: msgs.map(messageForAgents).join('\n\n'), participants: [], prefix: `${prefix}s`, shared: false, signal, job });
     const p = ctx.extra({ id: CHOOSER_PID, role: CHOOSER_TITLE, agent: lead.agent, model: lead.model, permission: 'read', label: names[lead.id] });
     const env = this.promptEnv();
     const ids = new Set(msgs.map((m) => m.msgId));
     const prompt = chooserPrompt({
       lead: names[lead.id],
       team: c.name,
-      cwd: c.cwd,
+      cwd: folder,
       task: ctx.baseTask,
       notes: c.goal,
       members: teamList(env, { ids: true, me: lead.id }),
@@ -1021,6 +1111,7 @@ export class GroupRuntime {
 
   private finishJob(job: Job, state: GroupTaskState, error?: string): void {
     if (this.job !== job) return;
+    for (const g of job.guards?.values() ?? []) void g.dispose();
     this.stopReportInterval();
     this.replyWaiter = undefined;
     this.turns.clear();
@@ -1066,6 +1157,27 @@ export class GroupRuntime {
       level: 'warn',
       text: dropped ? `正在停止，已通知各 agent 结束手上的操作；排队的 ${dropped} 条消息也不再处理。` : '正在停止，已通知各 agent 结束手上的操作…',
     });
+    job.controller.abort();
+  }
+
+  /** 项目组被删除了（定时巡检等着它时用） */
+  get removed(): boolean {
+    return this.disposed;
+  }
+
+  /** 只停下某一条消息的事（定时巡检被删除、应用关闭时）：还在排队就拿掉，正在做就停下这个任务；别的排队消息照常处理 */
+  cancelMessage(msgId: string, why = '这条消息的任务被停止了'): void {
+    const i = this.pending.findIndex((m) => m.msgId === msgId);
+    if (i >= 0) {
+      this.pending.splice(i, 1);
+      this.touch({ queued: this.pending.length });
+      this.emit({ type: 'note', level: 'info', text: `${why}（还在排队，不再处理）。` });
+      return;
+    }
+    const t = this.trace(msgId);
+    const job = this.job;
+    if (t.state !== 'running' || !job || job.taskId !== t.taskId || job.controller.signal.aborted) return;
+    this.emit({ type: 'note', level: 'warn', text: `${why}，正在通知各 agent 结束手上的操作…` });
     job.controller.abort();
   }
 
@@ -1144,7 +1256,7 @@ export class GroupRuntime {
    * 任务里出了错，结束时自动总结教训（有监工是监工，没有就请记录员——用规划师的 agent，没有规划师就用第一个成员的）
    */
   private async memory(ctx: RunContext, job: Job, msgs: PendingMsg[]): Promise<void> {
-    const c = this.config;
+    const c = job.cfg;
     try {
       job.mem = await TaskMemory.attach(ctx, {
         store: this.host.lessons,
@@ -1166,7 +1278,7 @@ export class GroupRuntime {
     if (!c.planner && !c.supervisor) return undefined;
     const auto = c.style === 'auto';
     const mode = auto ? undefined : MODE_MAP[c.style as ModeId];
-    const task = msgs.map((m) => m.text).join('\n\n');
+    const task = msgs.map(messageForAgents).join('\n\n');
     const ids = new Set(msgs.map((m) => m.msgId));
     let docsDir: string | undefined;
     if (c.planner?.writeDocs) {
@@ -1246,7 +1358,7 @@ export class GroupRuntime {
     if (!this.config.planner?.writeDocs || !bp?.markdown) return;
     try {
       await writeFile(
-        pjoin(this.config.cwd, DOCS_DIR, 'blueprint.md'),
+        pjoin(this.cfg.cwd, DOCS_DIR, 'blueprint.md'),
         `<!-- AgentCollab 项目组「${this.config.name}」的项目蓝图（第 ${bp.version} 版）。在 AgentCollab 里修改；直接改这个文件会被覆盖 -->\n\n${bp.markdown}\n`,
       );
     } catch {
@@ -1276,7 +1388,7 @@ export class GroupRuntime {
     );
     const goal = this.config.goal?.trim();
     return [
-      msgs.map((m) => m.text).join('\n\n'),
+      msgs.map(messageForAgents).join('\n\n'),
       goal ? `---\n**Project notes (pinned in the work group):**\n${goal}` : '',
       earlier ? `---\n**Earlier in this work group (for reference):**\n\n${earlier}` : '',
     ]
@@ -1293,6 +1405,8 @@ export class GroupRuntime {
     shared: boolean;
     signal: AbortSignal;
     options?: Record<string, unknown>;
+    /** 任务里的上下文：每一步过预算熔断和安全护栏 */
+    job?: Job;
   }): Promise<RunContext> {
     const settings = structuredClone(this.host.settings());
     const drivers = this.host.drivers();
@@ -1302,7 +1416,7 @@ export class GroupRuntime {
     this.secrets = secrets;
     return new RunContext({
       runId: o.taskId,
-      config: { task: o.task, mode: o.mode, cwd: this.config.cwd, participants: o.participants, options: o.options ?? this.cfg.options },
+      config: { task: o.task, mode: o.mode, cwd: this.cfg.cwd, participants: o.participants, options: o.options ?? this.cfg.options },
       settings,
       env,
       agentEnv: this.host.agentEnv(ids),
@@ -1315,8 +1429,143 @@ export class GroupRuntime {
       worktreeBase: this.host.worktreeBase(),
       waitAnswer: (askId) => this.waitAnswer(askId, o.signal),
       idPrefix: o.prefix,
-      ...(o.shared ? { sessions: this.sessions } : {}),
+      ...(o.shared ? { sessions: this.sessions, groupId: this.id } : {}),
+      ...(o.job && this.host.policies ? { turnHooks: this.turnHooks(o.job) } : {}),
     });
+  }
+
+  // ---------------- 预算熔断、安全护栏 ----------------
+
+  /** 任务里每一步的护栏：开始前过预算、记下改动基线；给 agent 的限制和说明；做完后检查改动 */
+  private turnHooks(job: Job): TurnHooks {
+    return {
+      before: async (ctx, t) => {
+        const pol = this.host.policies?.(this.id);
+        await this.budgetGate(ctx, job, pol);
+        if (t.permission === 'read' || !pol?.guardrail || job.guardBroken) return;
+        const g = this.guardFor(job, t.cwd, pol);
+        // 没人在这个文件夹里做事：重新记基线（之前你自己改的不算这一步的）
+        if (g.active === 0) {
+          try {
+            await g.begin();
+          } catch (e) {
+            job.guardBroken = true;
+            this.emit({ type: 'note', level: 'warn', text: `安全护栏没法记录改动（${clip(errorMessage(e), 160)}），这个任务里不再检查文件改动；命令限制照常。` });
+            return;
+          }
+        }
+        g.active++;
+      },
+      limits: (t) => {
+        const pol = this.host.policies?.(this.id);
+        if (!pol?.guardrail && !pol?.projectKind) return undefined;
+        const note = guardPromptNote(pol.guardrail, t.cwd, pol.projectKind);
+        const guard = pol.guardrail ? agentGuard(pol.guardrail, t.permission) : undefined;
+        return { ...(note ? { note } : {}), ...(guard ? { guard } : {}) };
+      },
+      after: async (ctx, t) => {
+        if (t.permission === 'read' || job.guardBroken) return;
+        const g = job.guards?.get(t.cwd);
+        if (!g || g.active === 0) return;
+        g.active--;
+        await g.serial(() => this.reviewChanges(ctx, job, g, t));
+      },
+    };
+  }
+
+  /** 预算：到了提醒线说一声；用完了（开了「到了上限就停下来」）先问你停下还是让这个任务做完 */
+  private async budgetGate(ctx: RunContext, job: Job, pol: GroupPolicies | undefined): Promise<void> {
+    const b = pol?.budget?.();
+    if (!b || b.state === 'ok' || job.budgetOverride) return;
+    const why = (b.message ?? '').replace(/[。.\s]+$/, '');
+    if (b.state === 'warn' || !pol?.pauseOnExceed) {
+      if (!job.budgetWarned) {
+        job.budgetWarned = true;
+        this.emit({ type: 'note', level: 'warn', text: `预算提醒：${why || '快用到上限了'}。` });
+      }
+      return;
+    }
+    const ans = await this.askInTask(
+      ctx,
+      `预算用完了：${why || '已经用到上限'}`,
+      [
+        { id: 'stop', label: '停下这个任务', primary: true },
+        { id: 'continue', label: '让这个任务做完' },
+      ],
+      { detail: '这个项目组开了预算熔断。选「让这个任务做完」只放行这一个任务，下一个任务开始前还会拦；要调高上限，在项目组顶栏的「治理与规则」（盾牌图标）里改。' },
+    );
+    if (ans.choice === 'continue') {
+      job.budgetOverride = true;
+      this.emit({ type: 'note', level: 'info', text: '按你的选择，这个任务超出预算继续做完。' });
+      return;
+    }
+    job.budgetStopped = true;
+    this.emit({ type: 'note', level: 'warn', text: '预算用完了，按你的选择停下这个任务。' });
+    job.controller.abort();
+    throw new CancelledError();
+  }
+
+  /** 任务里停下来问你（预算、护栏）：项目组显示「在等你回复」并通知你，回答后接着做 */
+  private async askInTask(ctx: RunContext, question: string, options: AskOption[], o: { detail?: string }): Promise<{ choice: string; note?: string }> {
+    this.setStatus('waiting');
+    this.notice('ask', question);
+    try {
+      return await ctx.askUser(question, options, o);
+    } finally {
+      if (this.job && !this.disposed) this.setStatus('running');
+    }
+  }
+
+  private guardFor(job: Job, cwd: string, pol: GroupPolicies): FileGuard {
+    job.guards ??= new Map();
+    let g = job.guards.get(cwd);
+    if (!g) {
+      g = new FileGuard(cwd, () => this.host.policies?.(this.id)?.guardrail, { shadowRoot: pol.shadowRoot, backupRoot: pol.backupRoot });
+      job.guards.set(cwd, g);
+    }
+    return g;
+  }
+
+  /** 一步做完：越界的改动已经自动还原，说一声；要你确认的（删文件、严格模式）问你保留还是撤销 */
+  private async reviewChanges(ctx: RunContext, job: Job, g: FileGuard, t: TurnInfo & { cancelled: boolean }): Promise<void> {
+    let out;
+    try {
+      out = await g.check(t.name);
+    } catch (e) {
+      job.guardBroken = true;
+      this.emit({ type: 'note', level: 'warn', text: `安全护栏检查改动时出错（${clip(errorMessage(e), 160)}），这个任务里不再检查文件改动。` });
+      return;
+    }
+    if (out.reverted.length) {
+      this.emit({
+        type: 'note',
+        level: 'warn',
+        text: `安全护栏：${t.name}这一步有 ${out.reverted.length} 处改动越界，已经还原：\n${changeLines(out.reverted)}${out.backupDir ? `\n\n被撤销的版本备份在 ${out.backupDir}` : ''}`,
+        mistake: true,
+      });
+    }
+    if (!out.confirm.length) return;
+    if (t.cancelled || job.controller.signal.aborted) {
+      // 任务被停止了，没法问你：先留着，告诉你在哪
+      await g.resolve(true, t.name);
+      this.emit({ type: 'note', level: 'warn', text: `安全护栏：${t.name}停下前改了这些文件，按规定要你确认，但任务已经停止，先保留了：\n${changeLines(out.confirm)}` });
+      return;
+    }
+    const deletes = out.confirm.filter((c) => c.kind === 'deleted');
+    const question = deletes.length === out.confirm.length ? `${t.name}删了 ${deletes.length} 个文件，保留这些删除吗？` : `${t.name}这一步改了 ${out.confirm.length} 个文件，保留这些改动吗？`;
+    const ans = await this.askInTask(
+      ctx,
+      question,
+      [
+        { id: 'keep', label: '保留', primary: true },
+        { id: 'undo', label: '撤销这些改动', danger: true },
+      ],
+      { detail: `安全护栏要求这类改动先经你确认：\n${changeLines(out.confirm, 20)}\n\n撤销会把这些文件还原到这一步之前的样子（被撤销的版本另外备份，不会丢）。` },
+    );
+    const backup = await g.resolve(ans.choice !== 'undo', t.name);
+    if (ans.choice === 'undo') {
+      this.emit({ type: 'note', level: 'info', text: `已撤销 ${out.confirm.length} 处改动。${backup ? `被撤销的版本备份在 ${backup}` : ''}` });
+    }
   }
 
   // ---------------- 汇报员 ----------------

@@ -1,5 +1,34 @@
 // 主进程（core）与界面（renderer）共享的类型定义。
 import type { CliAttach, CliHistoryList, CliHistoryQuery, CliTranscript, CliWindow, CliWindowInput, CliWindowPatch } from './cli';
+import type {
+  AttachmentUpload,
+  AutomationJob,
+  AutomationJobInput,
+  AutomationReviewStatus,
+  AutomationRunRecord,
+  BudgetStatus,
+  CageNodeStatus,
+  CheckpointRecord,
+  DocSearchResult,
+  ExportReportResult,
+  ExtractedArtifact,
+  GitDeliveryResult,
+  InboxItem,
+  PreviewUrlHint,
+  RemoteServerConfig,
+  RemoteServerStatus,
+  SavedAttachment,
+  SlashPromptTemplate,
+  SummaryHandoffResult,
+  TeamPresetId,
+  WeComBotConfigPatch,
+  WeComBotStatus,
+  WeComSyncResult,
+  WorkbenchGroupMeta,
+  WorkspaceDiffResult,
+  WorkspaceFileItem,
+  WorkspaceRule,
+} from './workbench';
 
 /**
  * 有原生适配的三家：AgentCollab 直接驱动它们的官方命令行（参数映射、流式解析、登录检测都是专门写的）。
@@ -867,14 +896,29 @@ export type GroupTaskState = 'start' | 'done' | 'failed' | 'cancelled' | 'interr
  * 项目组的事件流：agent 回合、提示、提问、验证命令、结果和运行记录里的一样，另外加上：
  * 项目组设置、你发的消息、任务的开始和结束、主持的安排。
  */
+/** 项目组里一条消息不是你亲自发的：CEO 替你交代的，或者定时巡检到点交下来的 */
+export type MessageSource = { kind: 'ceo'; name: string } | { kind: 'automation'; name: string };
+
 export type GroupEventBody =
   | Exclude<RunEventBody, { type: 'run.start' } | { type: 'run.status' }>
   | { type: 'group.config'; config: GroupConfig; reason: 'created' | 'updated' }
   /**
    * 你在项目组里发的消息；mentions 是 @ 到的成员编号（汇报员是 reporter）；style 是你给这个任务指定的协同方式。
-   * from：不是你亲自发的——CEO 替你交给这个组的任务（name 是 CEO 的称呼）
+   * from：不是你亲自发的——CEO 替你交给这个组的任务（name 是 CEO 的称呼），或者定时巡检到点交下来的（name 是巡检的名字）。
+   * context：随消息一起交给 agent、但不显示在你的消息里的内容（匹配到的目录规则）；rules 是这些规则的文件名。
+   * cwd：这条消息的任务在哪个文件夹里做（定时巡检的独立 worktree），不填就是项目组的文件夹
    */
-  | { type: 'group.message'; msgId: string; text: string; mentions: string[]; style?: GroupStyle; from?: { kind: 'ceo'; name: string } }
+  | {
+      type: 'group.message';
+      msgId: string;
+      text: string;
+      mentions: string[];
+      style?: GroupStyle;
+      from?: MessageSource;
+      context?: string;
+      rules?: string[];
+      cwd?: string;
+    }
   /**
    * kind：task 交给全组按协同方式处理；direct 只让 @ 到的成员回复。
    * accepted：有监工时，任务结束时验收通过了没有（没验收就没有这一项）。msgIds：开始时，这个任务处理的是哪几条消息
@@ -1159,6 +1203,52 @@ export interface CollabApi {
   listCliHistory(query?: CliHistoryQuery): Promise<CliHistoryList>;
   /** 一个历史会话的内容（打开之前先看看） */
   getCliHistorySession(agent: NativeAgentId, sessionId: string): Promise<CliTranscript>;
+  // ---- V1/V2/V3 通用工作台（编程 + 科研/文档） ----
+  wbListCheckpoints(groupId: string): Promise<CheckpointRecord[]>;
+  wbCreateCheckpoint(groupId: string, label: string, turnId?: string): Promise<CheckpointRecord>;
+  wbGetDiff(groupId: string, baseCheckpointId?: string): Promise<WorkspaceDiffResult>;
+  wbRevertCheckpoint(groupId: string, checkpointId: string): Promise<{ ok: boolean; restoredRef: string; backupCheckpointId: string }>;
+  wbCommitChanges(groupId: string, message: string): Promise<GitDeliveryResult>;
+  wbCreatePr(groupId: string, opts: { title: string; body?: string; draft?: boolean }): Promise<GitDeliveryResult>;
+  wbListFiles(cwd: string, query?: string, limit?: number): Promise<WorkspaceFileItem[]>;
+  wbListSlashPrompts(cwd?: string): Promise<SlashPromptTemplate[]>;
+  wbSaveAttachment(groupId: string, upload: AttachmentUpload): Promise<SavedAttachment>;
+  wbExportReport(groupId: string, format: 'markdown' | 'html', saveToDisk?: boolean): Promise<ExportReportResult>;
+  wbBuildSummaryHandoff(groupId: string): Promise<SummaryHandoffResult>;
+  wbOpenExternalApp(cwd: string, app: 'explorer' | 'vscode' | 'cursor' | 'terminal'): Promise<{ ok: boolean; message?: string }>;
+  wbGetGroupMeta(groupId: string): Promise<WorkbenchGroupMeta>;
+  wbSaveGroupMeta(groupId: string, patch: Partial<WorkbenchGroupMeta>): Promise<WorkbenchGroupMeta>;
+  wbGetBudgetStatus(groupId: string): Promise<BudgetStatus>;
+  wbListRules(cwd: string, activePaths?: string[]): Promise<WorkspaceRule[]>;
+  wbSaveRule(cwd: string, input: { name: string; description: string; globs: string[]; alwaysApply: boolean; body: string }): Promise<WorkspaceRule>;
+  wbDeleteRule(cwd: string, name: string): Promise<void>;
+  wbGetArtifacts(groupId: string): Promise<{ artifacts: ExtractedArtifact[]; previewUrls: PreviewUrlHint[] }>;
+  wbSaveArtifact(groupId: string, artifact: ExtractedArtifact, filename?: string): Promise<{ path: string }>;
+  wbGetCageStatus(cwd?: string, live?: boolean, force?: boolean): Promise<CageNodeStatus>;
+  wbOpenCageView(view: 'collab' | 'accounts' | 'storage', projectDir?: string): Promise<{ ok: boolean; url: string; error?: string }>;
+  wbHireTeamPreset(presetId: TeamPresetId): Promise<Employee[]>;
+  wbSearchDocs(cwd: string, query: string, opts?: { limit?: number; extFilter?: string[] }): Promise<DocSearchResult>;
+  wbListAutomations(): Promise<AutomationJob[]>;
+  wbCreateAutomation(input: AutomationJobInput): Promise<AutomationJob>;
+  wbUpdateAutomation(id: string, patch: Partial<AutomationJobInput>): Promise<AutomationJob>;
+  wbDeleteAutomation(id: string): Promise<void>;
+  wbRunAutomationNow(id: string): Promise<AutomationRunRecord>;
+  wbListAutomationRuns(limit?: number): Promise<AutomationRunRecord[]>;
+  wbDecideAutomationRun(runId: string, decision: Extract<AutomationReviewStatus, 'merged' | 'discarded'>): Promise<AutomationRunRecord>;
+  wbGetRemoteStatus(): Promise<RemoteServerStatus>;
+  wbStartRemote(override?: Partial<RemoteServerConfig>): Promise<RemoteServerStatus>;
+  wbStopRemote(): Promise<RemoteServerStatus>;
+  wbRotateRemoteToken(): Promise<RemoteServerStatus>;
+  wbGetWeComStatus(): Promise<WeComBotStatus>;
+  wbSaveWeComConfig(patch: WeComBotConfigPatch): Promise<WeComBotStatus>;
+  wbStartWeCom(): Promise<WeComBotStatus>;
+  wbStopWeCom(): Promise<WeComBotStatus>;
+  wbBindWeComChat(chatId: string, groupId: string | null): Promise<WeComBotStatus>;
+  wbTestWeComPush(chatId?: string, text?: string): Promise<{ ok: boolean; error?: string }>;
+  wbSyncWeComGroups(opts?: { groupId?: string; replayHistory?: boolean }): Promise<WeComSyncResult>;
+  wbReplayWeComHistory(groupId: string, opts?: { chatId?: string; count?: number }): Promise<{ ok: boolean; count: number; error?: string }>;
+  wbGetWeComEgressIp(viaCageSsh?: boolean): Promise<{ ok: boolean; ip?: string; source: 'cage-config' | 'cage-ssh' | 'direct'; error?: string }>;
+  wbListInbox(): Promise<InboxItem[]>;
 }
 
 export const API_METHODS: (keyof CollabApi)[] = [
@@ -1229,6 +1319,51 @@ export const API_METHODS: (keyof CollabApi)[] = [
   'getCliTranscript',
   'listCliHistory',
   'getCliHistorySession',
+  'wbListCheckpoints',
+  'wbCreateCheckpoint',
+  'wbGetDiff',
+  'wbRevertCheckpoint',
+  'wbCommitChanges',
+  'wbCreatePr',
+  'wbListFiles',
+  'wbListSlashPrompts',
+  'wbSaveAttachment',
+  'wbExportReport',
+  'wbBuildSummaryHandoff',
+  'wbOpenExternalApp',
+  'wbGetGroupMeta',
+  'wbSaveGroupMeta',
+  'wbGetBudgetStatus',
+  'wbListRules',
+  'wbSaveRule',
+  'wbDeleteRule',
+  'wbGetArtifacts',
+  'wbSaveArtifact',
+  'wbGetCageStatus',
+  'wbOpenCageView',
+  'wbHireTeamPreset',
+  'wbSearchDocs',
+  'wbListAutomations',
+  'wbCreateAutomation',
+  'wbUpdateAutomation',
+  'wbDeleteAutomation',
+  'wbRunAutomationNow',
+  'wbListAutomationRuns',
+  'wbDecideAutomationRun',
+  'wbGetRemoteStatus',
+  'wbStartRemote',
+  'wbStopRemote',
+  'wbRotateRemoteToken',
+  'wbGetWeComStatus',
+  'wbSaveWeComConfig',
+  'wbStartWeCom',
+  'wbStopWeCom',
+  'wbBindWeComChat',
+  'wbTestWeComPush',
+  'wbSyncWeComGroups',
+  'wbReplayWeComHistory',
+  'wbGetWeComEgressIp',
+  'wbListInbox',
 ];
 
 /** 后端主动推送给界面的消息 */
@@ -1277,7 +1412,11 @@ export type PushMessage =
   /** 软件更新的状态变了（检查、下载进度、下载好了） */
   | { kind: 'update'; state: UpdateState }
   /** 切到用量监控（悬浮窗菜单、通知被点击） */
-  | { kind: 'showMonitor' };
+  | { kind: 'showMonitor' }
+  /** 企业微信智能机器人长连接状态或绑定列表变了 */
+  | { kind: 'wecomStatus'; status: WeComBotStatus }
+  /** 定时巡检有变化（开始跑、跑完、审查过）：界面重新读一遍 */
+  | { kind: 'automations' };
 
 /** 用量监控（内置的 TokenPulse 核心）子进程的状态 */
 /** 软件更新的状态（见 src/main/updater.ts、docs/发布与更新.md） */
@@ -1345,4 +1484,6 @@ export interface CollabBridge {
   update?: UpdateBridge;
   /** 运行环境：desktop 为 Electron，web 为浏览器调试模式 */
   platform: 'desktop' | 'web';
+  /** 手机、平板通过「远程访问」打开的页面：没有文件管理器、文件夹选择框和用量监控 */
+  remote?: boolean;
 }

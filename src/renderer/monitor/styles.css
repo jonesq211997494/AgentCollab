@@ -5,28 +5,28 @@
 
 /* ── 设计令牌（与原型"石墨控制台"一致）。深色为默认，浅色覆盖同名变量 ── */
 :root {
-  --bg: #131519;
-  --panel: #1a1d22;
-  --panel2: #262a31;
-  --side: #1f2228; /* 侧栏底色，和主界面的 --panel-2 一样 */
-  --line: #2b3038;
-  --line2: #3a404a;
-  --text: #e5e7eb;
-  --text2: #c3c8d0;
-  --text3: #8f97a3;
-  --accent: #8484f4;
-  --accentBg: #5b5bd6;
-  --wash: rgba(132, 132, 244, 0.16);
-  --grid: #262a31;
-  --axis: #3a404a;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --pop: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --bg: #111318;
+  --panel: #181b22;
+  --panel2: #222631;
+  --side: #15181f; /* 侧栏底色，和主界面的 --panel-2 一样 */
+  --line: rgba(255, 255, 255, 0.08);
+  --line2: rgba(255, 255, 255, 0.15);
+  --text: #edf0f7;
+  --text2: #bcc3d1;
+  --text3: #828b9c;
+  --accent: #818cf8;
+  --accentBg: #5554d9;
+  --wash: rgba(129, 140, 248, 0.15);
+  --grid: #222631;
+  --axis: #3a404e;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --pop: 0 16px 40px rgba(0, 0, 0, 0.56);
   --scrim: rgba(5, 7, 10, 0.55);
-  --good: #3ec27a;
-  --warn: #fab219;
+  --good: #34d399;
+  --warn: #fbbf24;
   --serious: #ec835a;
-  --crit: #ef6b6b;
-  --warnTrack: rgba(250, 178, 25, 0.16);
+  --crit: #f87171;
+  --warnTrack: rgba(251, 191, 36, 0.16);
   /* agent 分类色：a1 Claude Code · a2 Codex · a3 Gemini · a4 OpenCode · a5 API 代理（OpenTelemetry 用中性色） */
   --a1: #d95926;
   --a2: #199e70;
@@ -48,26 +48,26 @@
 }
 
 :root[data-theme="light"] {
-  --bg: #f5f6f8;
+  --bg: #f4f5f8;
   --panel: #ffffff;
-  --panel2: #eef0f4;
-  --side: #f8f9fb;
-  --line: #e3e6eb;
-  --line2: #cfd4dc;
-  --text: #1c2027;
-  --text2: #444b57;
-  --text3: #6c7380;
-  --accent: #5b5bd6;
-  --accentBg: #5b5bd6;
-  --wash: rgba(91, 91, 214, 0.1);
-  --grid: #edeff2;
+  --panel2: #eceff5;
+  --side: #f8f9fc;
+  --line: rgba(15, 23, 42, 0.085);
+  --line2: rgba(15, 23, 42, 0.16);
+  --text: #141821;
+  --text2: #3f4756;
+  --text3: #667085;
+  --accent: #4f46e5;
+  --accentBg: #4f46e5;
+  --wash: rgba(79, 70, 229, 0.1);
+  --grid: #eceff5;
   --axis: #c6ccd5;
-  --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 1px 3px rgba(16, 24, 40, 0.05);
-  --pop: 0 12px 32px rgba(16, 24, 40, 0.14), 0 2px 6px rgba(16, 24, 40, 0.06);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+  --pop: 0 16px 36px -6px rgba(15, 23, 42, 0.16), 0 4px 10px -2px rgba(15, 23, 42, 0.06);
   --scrim: rgba(18, 21, 27, 0.32);
-  --good: #1a9d55;
-  --crit: #d33b3b;
-  --warnTrack: rgba(250, 178, 25, 0.22);
+  --good: #15803d;
+  --crit: #dc2626;
+  --warnTrack: rgba(217, 119, 6, 0.2);
   --a1: #eb6834;
   --a2: #1baf7a;
   --a3: #eda100;

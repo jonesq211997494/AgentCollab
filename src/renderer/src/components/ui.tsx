@@ -2,6 +2,7 @@
 import {
   Ban,
   Check,
+  ChevronLeft,
   CircleAlert,
   CircleCheck,
   CircleX,
@@ -26,7 +27,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { agentMeta, type AgentMeta } from '../../../shared/agents';
 import { MODE_MAP } from '../../../shared/modes';
 import type { AgentId, CustomAgentDef, ModeId, RunConfig, RunStatus } from '../../../shared/types';
-import { answerConfirm, setSideOpen, useStore } from '../store';
+import { answerConfirm, setPhoneDetail, setSideOpen, useStore } from '../store';
 
 const MODE_ICONS: Record<string, LucideIcon> = { Workflow, Network, MessagesSquare, Trophy, Landmark, Scale, FlaskConical, ScanSearch };
 
@@ -129,6 +130,15 @@ export function SideToggle() {
   return (
     <button className={`btn ghost side-toggle${open ? ' active' : ''}`} title={open ? '收起侧栏' : '打开侧栏：实时状态、计划和成员'} aria-label={open ? '收起侧栏' : '打开侧栏：实时状态、计划和成员'} aria-expanded={open} onClick={() => setSideOpen(!open)}>
       <PanelRight size={16} />
+    </button>
+  );
+}
+
+/** 手机上（很窄的屏幕）详情页顶上的「返回列表」；宽屏上藏起来 */
+export function PhoneBack({ section, label }: { section: 'group' | 'staff'; label: string }) {
+  return (
+    <button className="btn ghost phone-back" onClick={() => setPhoneDetail(section, false)}>
+      <ChevronLeft size={16} /> {label}
     </button>
   );
 }

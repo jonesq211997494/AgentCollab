@@ -443,16 +443,54 @@ export class CeoRuntime {
     this.host.push({ kind: 'ceo', summary: this.summary() });
   }
 
-  /** 你对 CEO 说话：CEO 空着就马上处理；正在处理别的事时排队，处理完接着看 */
-  send(text: string): void {
+  /** 你对 CEO 说话：CEO 空着就马上处理；正在处理别的事时排队，处理完接着看。返回这条消息的编号 */
+  send(text: string): string {
     if (this.disposed) throw new Error('CEO 已经下班了');
     if (!this.record.config) throw new Error('还没有任命 CEO');
     const t = String(text ?? '').trim();
     if (!t) throw new Error('消息是空的');
     if (t.length > CEO_LIMITS.message) throw new Error(`消息太长了（最多 ${CEO_LIMITS.message} 个字）`);
-    this.emit({ type: 'ceo.message', msgId: newId('msg'), text: t });
+    const msgId = newId('msg');
+    this.emit({ type: 'ceo.message', msgId, text: t });
     this.autoPasses = 0;
     this.kick();
+    return msgId;
+  }
+
+  /**
+   * 你说的一条话 CEO 处理到哪了（定时巡检交给 CEO 时用）：还在排队、正在处理、处理完了（带上 CEO 这次的回复）、没了。
+   * 排着队、CEO 却空着（上一件事失败或被停止后不会自己接着来）时，让它接着处理
+   */
+  traceMessage(msgId: string):
+    | { state: 'queued' }
+    | { state: 'running' }
+    | { state: 'ended'; end: CeoTurnState; reply?: string; error?: string }
+    | { state: 'gone' } {
+    if (this.disposed) return { state: 'gone' };
+    const at = this.events.findIndex((e) => e.type === 'ceo.message' && e.msgId === msgId);
+    if (at < 0) return { state: 'gone' };
+    let start = -1;
+    for (let i = at + 1; i < this.events.length; i++) {
+      const e = this.events[i];
+      if (e.type === 'ceo.turn' && e.state === 'start') {
+        start = i;
+        break;
+      }
+    }
+    if (start < 0) {
+      if (!this.pass) this.kick();
+      return { state: 'queued' };
+    }
+    const key = (this.events[start] as Extract<CeoEvent, { type: 'ceo.turn' }>).turnKey;
+    const replies: string[] = [];
+    for (let i = start + 1; i < this.events.length; i++) {
+      const e = this.events[i];
+      if (e.type === 'ceo.reply') replies.push(e.text);
+      else if (e.type === 'ceo.turn' && e.turnKey === key && e.state !== 'start') {
+        return { state: 'ended', end: e.state, ...(replies.length ? { reply: replies.join('\n\n') } : {}), ...(e.error ? { error: e.error } : {}) };
+      }
+    }
+    return { state: 'running' };
   }
 
   /** 停下 CEO 手上的事（排队的事留着，下次你说话时一起看） */

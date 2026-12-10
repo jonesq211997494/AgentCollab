@@ -19,6 +19,16 @@ export async function git(cwd: string, args: string[], timeoutMs = 120_000): Pro
   return { code: r.code, stdout: r.stdout, stderr: r.stderr };
 }
 
+/**
+ * 替你提交、合并时用的身份：仓库里配置了 user.name 和 user.email 就用你自己的（签名等设置也照你的）；
+ * 缺了哪个才补上 AgentCollab 的，免得提交失败
+ */
+export async function userIdentArgs(cwd: string): Promise<string[]> {
+  const [n, e] = await Promise.all([git(cwd, ['config', 'user.name']), git(cwd, ['config', 'user.email'])]);
+  const has = (r: GitResult) => r.code === 0 && Boolean(r.stdout.trim());
+  return [...(has(n) ? [] : ['-c', 'user.name=AgentCollab']), ...(has(e) ? [] : ['-c', 'user.email=agent-collab@localhost'])];
+}
+
 async function gitOk(cwd: string, args: string[]): Promise<string> {
   const r = await git(cwd, args);
   if (r.code !== 0) throw new Error(`git ${args.filter((a) => !a.startsWith('user.')).join(' ')} 失败：${(r.stderr || r.stdout).trim()}`);
@@ -152,8 +162,10 @@ export async function conflictedFiles(cwd: string): Promise<string[]> {
   return lines((await git(cwd, ['diff', '--name-only', '--diff-filter=U'])).stdout);
 }
 
-export async function mergeBranch(cwd: string, branch: string, message: string): Promise<{ ok: boolean; conflicts: string[]; output: string }> {
-  const r = await git(cwd, [...IDENT, 'merge', '--no-ff', '--no-edit', '-m', message, branch]);
+/** 合并分支。asUser：你决定合并的（比如采纳定时巡检的结果），用你自己的 git 身份 */
+export async function mergeBranch(cwd: string, branch: string, message: string, opts: { asUser?: boolean } = {}): Promise<{ ok: boolean; conflicts: string[]; output: string }> {
+  const ident = opts.asUser ? await userIdentArgs(cwd) : IDENT;
+  const r = await git(cwd, [...ident, 'merge', '--no-ff', '--no-edit', '-m', message, branch]);
   if (r.code === 0) return { ok: true, conflicts: [], output: r.stdout.trim() };
   return { ok: false, conflicts: await conflictedFiles(cwd), output: `${r.stdout}\n${r.stderr}`.trim() };
 }

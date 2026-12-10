@@ -49,7 +49,7 @@ import {
   type SupervisorConfig,
   type UpdateState,
 } from '../../shared/types';
-import { bridge, call, cleanError } from './api';
+import { bridge, call, cleanError, setNotifier } from './api';
 import { applyEvents, emptyView, type RunView } from './timeline';
 
 /** 「设置 → 协同运行」的页面：新建协作、一次协作的过程 */
@@ -58,11 +58,11 @@ export type Route = { page: 'new' } | { page: 'run'; runId: string };
 /** empty：还没有项目组时的空状态（点「新建项目组」再进表单） */
 export type GroupRoute = { page: 'empty' } | { page: 'new' } | { page: 'group'; groupId: string } | { page: 'edit'; groupId: string };
 export type Theme = 'system' | 'light' | 'dark';
-/** 左侧切换栏：CEO（替你管公司、和你对接）/ 项目组（员工一起干活）/ 员工（公司的 AI 员工）/ 用量（TokenPulse 用量监控）；最下面是设置 */
-export type Section = 'ceo' | 'group' | 'staff' | 'monitor' | 'settings';
-/** 「设置」里的分页：常规 / Agent 接入 / 协同运行（固定流程的多 agent 协作）/ CLI（直接用各家 CLI 的窗口）/ 错误记忆 */
-export type SettingsTab = 'general' | 'agents' | 'collab' | 'cli' | 'memory';
-export const SETTINGS_TABS: SettingsTab[] = ['general', 'agents', 'collab', 'cli', 'memory'];
+/** 左侧切换栏：CEO / 待办 / 项目组 / 员工 / 用量；最下面是设置 */
+export type Section = 'ceo' | 'inbox' | 'group' | 'staff' | 'monitor' | 'settings';
+/** 「设置」里的分页：常规 / Agent 管理 / 协同运行 / CLI 窗口 / 错误记忆 / 定时巡检 / 远程访问 */
+export type SettingsTab = 'general' | 'agents' | 'collab' | 'cli' | 'memory' | 'automations' | 'remote';
+export const SETTINGS_TABS: SettingsTab[] = ['general', 'agents', 'collab', 'cli', 'memory', 'automations', 'remote'];
 
 /** 「招聘员工」「修改员工资料」对话框 */
 export interface EmployeeDialogState {
@@ -165,6 +165,8 @@ interface State {
   confirmReq?: ConfirmRequest;
   /** 窄窗口里右侧栏是不是打开着（宽窗口里右侧栏一直显示） */
   sideOpen: boolean;
+  /** 手机（很窄的屏幕）上项目组、员工这两栏现在看的是详情；否则看的是列表。宽屏上两样一起显示，用不到 */
+  phoneDetail: Partial<Record<'group' | 'staff', boolean>>;
   theme: Theme;
   section: Section;
   settingsTab: SettingsTab;
@@ -203,6 +205,8 @@ interface State {
   /** 打开「错误记忆」时要突出显示的那一条 */
   memoryFocus?: string;
   lessonDialog?: LessonDialogState;
+  /** 全局 Ctrl+K 命令面板 */
+  cmdOpen: boolean;
 }
 
 function readTheme(): Theme {
@@ -256,7 +260,7 @@ function readStart(): { section: Section; settingsTab: SettingsTab } {
   if (hashGroup()) return { section: 'group', settingsTab };
   if (location.hash === '#ceo') return { section: 'ceo', settingsTab };
   const v = readLocal(SECTION_KEY);
-  if (v === 'ceo' || v === 'group' || v === 'staff' || v === 'monitor' || v === 'settings') return { section: v, settingsTab };
+  if (v === 'ceo' || v === 'inbox' || v === 'group' || v === 'staff' || v === 'monitor' || v === 'settings') return { section: v, settingsTab };
   if (v === 'collab' || v === 'cli' || v === 'memory') return { section: 'settings', settingsTab: v };
   return { section: 'group', settingsTab };
 }
@@ -276,6 +280,7 @@ export const useStore = create<State>(() => ({
   accounts: {},
   toasts: [],
   sideOpen: false,
+  phoneDetail: {},
   theme: readTheme(),
   section: start.section,
   settingsTab: start.settingsTab,
@@ -290,10 +295,15 @@ export const useStore = create<State>(() => ({
   staffSelected: readLocal(STAFF_KEY) ?? undefined,
   staffUnread: 0,
   memoryUnread: 0,
+  cmdOpen: false,
 }));
 
 const set = useStore.setState;
 const get = useStore.getState;
+
+export function setCmdOpen(open: boolean): void {
+  set({ cmdOpen: open });
+}
 
 // ---------------- 通用 ----------------
 
@@ -337,6 +347,11 @@ export function answerConfirm(ok: boolean): void {
 
 export function setSideOpen(open: boolean): void {
   set({ sideOpen: open });
+}
+
+/** 手机上从详情回到列表（或者反过来） */
+export function setPhoneDetail(section: 'group' | 'staff', on: boolean): void {
+  set((s) => ({ phoneDetail: { ...s.phoneDetail, [section]: on } }));
 }
 
 /** 正在看「设置 → 错误记忆」 */
@@ -577,16 +592,35 @@ function onPush(msg: PushMessage): void {
   }
 }
 
+/**
+ * 手机远程访问断线又连上了：断开期间漏掉的推送补不回来，
+ * 重新拉一遍列表，正在看的项目组、CEO 的记录也重新读
+ */
+async function resync(): Promise<void> {
+  try {
+    const [runs, groups, employees] = await Promise.all([call('listRuns'), call('listGroups'), call('listEmployees')]);
+    set({ runs, groups: sortGroups(groups), employees, groupViews: {}, views: {}, ceoView: emptyView('ceo') });
+    const r = get().groupRoute;
+    if (r.page === 'group') void loadGroupView(r.groupId);
+    void loadCeo();
+  } catch {
+    // 又断了：下次连上再拉
+  }
+}
+
 let initialized = false;
 export async function initApp(): Promise<void> {
   if (initialized || !bridge) return;
   initialized = true;
   bridge.subscribe(onPush);
-  // 用量监控的状态不影响启动：查不到就当作出错，界面上可以重试
-  bridge.monitorState().then(
-    (m) => set((s) => (s.monitor ? {} : { monitor: m })),
-    (e: unknown) => set((s) => (s.monitor ? {} : { monitor: { phase: 'failed', error: `读取用量监控状态失败：${cleanError(e)}` } })),
-  );
+  setNotifier((text) => toast(text, 'info'));
+  if (bridge.remote) window.addEventListener('collab-reconnected', () => void resync());
+  // 用量监控的状态不影响启动：查不到就当作出错，界面上可以重试（手机远程访问时没有用量监控，不查）
+  if (!bridge.remote)
+    bridge.monitorState().then(
+      (m) => set((s) => (s.monitor ? {} : { monitor: m })),
+      (e: unknown) => set((s) => (s.monitor ? {} : { monitor: { phase: 'failed', error: `读取用量监控状态失败：${cleanError(e)}` } })),
+    );
   bridge.update?.state().then(
     (u) => set((s) => (s.update ? {} : { update: u })),
     () => undefined,
@@ -875,6 +909,34 @@ export async function addAgent(input: AddAgentInput): Promise<CustomAgentDef | u
   return added;
 }
 
+/** 一键添加 Claude Cage 云端隔离 ACP 成员（自动识别已发现的 cage-acp.mjs，幂等防重复） */
+export async function addCageClaudeAgent(overrideScript?: string, overrideCommand?: string): Promise<CustomAgentDef> {
+  const existing = get().settings?.customAgents.find(
+    (a) => a.kind === 'acp' && [a.id, a.name, a.command, ...a.args].some((s) => /(?:^|[^a-z0-9])cage(?:$|[^a-z0-9])/i.test(s)),
+  );
+  if (existing) return existing;
+  const cage = await call('wbGetCageStatus', undefined);
+  const script = (overrideScript ?? cage.acpScriptPath ?? '').trim();
+  if (!script) {
+    throw new Error('未自动找到 Claude Cage 的 cage-acp.mjs，请先启动一次 Claude Cage 或在「手动添加」中填写路径');
+  }
+  const command = (overrideCommand ?? cage.acpCommand ?? 'node').trim() || 'node';
+  const added = await addAgent({
+    source: 'manual',
+    def: {
+      name: 'Cage-Claude',
+      kind: 'acp',
+      command,
+      args: [script],
+      env: { CAGE_PINNED_MEMBER: '1' },
+      description: '通过 Claude Cage 云端轨道 1 隔离环境接入 Claude Code（支持全局共享上下文、RO/RW 目录防封管控与单端互斥保护）',
+      login: '在 Claude Cage 左侧「Claude 账号」中一键登录与切换多账号',
+    },
+  });
+  if (!added) throw new Error('添加 Cage-Claude 失败');
+  return added;
+}
+
 export async function updateAgent(id: string, def: CustomAgentInput): Promise<void> {
   set({ settings: await call('updateAgent', id, def) });
   void refreshAgents(false);
@@ -1031,7 +1093,7 @@ function onGroupNotice(msg: Extract<PushMessage, { kind: 'groupNotice' }>): void
 }
 
 export function navigateGroup(route: GroupRoute): void {
-  set({ groupRoute: route });
+  set((s) => ({ groupRoute: route, phoneDetail: { ...s.phoneDetail, group: route.page !== 'empty' } }));
   if (route.page === 'group') {
     writeLocal(GROUP_KEY, route.groupId);
     clearGroupUnread(route.groupId);
@@ -1367,7 +1429,7 @@ export function openEmployee(id: string): void {
 
 export function selectEmployee(id: string | undefined): void {
   if (id) writeLocal(STAFF_KEY, id);
-  set({ staffSelected: id });
+  set((s) => ({ staffSelected: id, phoneDetail: { ...s.phoneDetail, staff: Boolean(id) } }));
 }
 
 export function openEmployeeDialog(state: EmployeeDialogState = {}): void {

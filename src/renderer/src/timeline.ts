@@ -15,6 +15,7 @@ import type {
   GroupConfig,
   GroupEvent,
   GroupStyle,
+  MessageSource,
   GroupTaskState,
   LessonRef,
   ModeId,
@@ -177,8 +178,19 @@ export type Item =
   | { kind: 'result'; key: string; title: string; markdown: string }
   | { kind: 'status'; key: string; status: RunStatus; error?: string; ts: number }
   // ---- 项目组 ----
-  /** 你在组里说的话；from：CEO 代你交代的任务 */
-  | { kind: 'message'; key: string; msgId: string; text: string; mentions: string[]; style?: GroupStyle; from?: { kind: 'ceo'; name: string }; ts: number }
+  /** 你在组里说的话；from：CEO 代你交代的任务、定时巡检到点交下来的；rules：随消息交给 agent 的目录规则（只显示名字） */
+  | {
+      kind: 'message';
+      key: string;
+      msgId: string;
+      text: string;
+      mentions: string[];
+      style?: GroupStyle;
+      from?: MessageSource;
+      rules?: string[];
+      cwd?: string;
+      ts: number;
+    }
   | ({ kind: 'style'; key: string } & TaskStyleView)
   /** 员工总结了这次学到的 */
   | {
@@ -579,6 +591,8 @@ export function applyEvents(view: RunView, events: AnyEvent[]): RunView {
           mentions: e.mentions,
           ...(e.style ? { style: e.style } : {}),
           ...(e.from ? { from: e.from } : {}),
+          ...(e.rules?.length ? { rules: e.rules } : {}),
+          ...(e.cwd ? { cwd: e.cwd } : {}),
           ts: e.ts,
         });
         break;

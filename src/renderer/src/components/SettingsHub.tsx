@@ -1,14 +1,16 @@
 // 「设置」栏：上面一排分页——常规（外观、运行、员工成长、演示）、Agent 管理、协同运行（按固定流程跑一次的多 agent 协作）、
 // CLI（直接用各家 CLI 的窗口）、错误记忆。以前它们在最左侧的切换栏上，现在都收在这里。
 // 协同运行、CLI、错误记忆的页面一直保留着（来回切换不丢正在编辑的内容），常规和 Agent 管理第一次打开时才加载。
-import { Bot, NotebookPen, Settings, SlidersHorizontal, SquareTerminal, Workflow, type LucideIcon } from 'lucide-react';
+import { Bot, Clock, NotebookPen, Radio, Settings, SlidersHorizontal, SquareTerminal, Workflow, type LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import { useCli } from '../cli';
 import { openSettings, useStore, type SettingsTab } from '../store';
 import { AgentsPage } from './AgentsPage';
+import { AutomationsPage } from './AutomationsPage';
 import { CliHistoryPage, CliNewPage, CliSidebar, CliWindowPage, useCliActiveCount } from './Cli';
 import { MemoryPage } from './Memory';
 import { NewRunPage } from './NewRunPage';
+import { RemoteAccessPage } from './RemoteAccessPage';
 import { RunPage } from './RunPage';
 import { SettingsPage } from './SettingsPage';
 import { Sidebar } from './Sidebar';
@@ -19,9 +21,11 @@ export const SETTINGS_TAB_META: Record<SettingsTab, { label: string; title: stri
   collab: { label: '协同运行', title: '按固定流程跑一次的多 agent 协作：流水线、主控分派、竞赛、评审…', Icon: Workflow },
   cli: { label: 'CLI 窗口', title: '直接用 Claude Code、Codex、Gemini CLI：终端和会话窗口两种方式，关掉再打开还能接着聊', Icon: SquareTerminal },
   memory: { label: '错误记忆', title: 'agent 犯过的错和以后怎么避免，所有项目共用（agent 自动记，你可以浏览和修改）', Icon: NotebookPen },
+  automations: { label: '定时巡检', title: '周期 / Cron 后台自动巡检代码仓库与科研文档，并进入待审查队列', Icon: Clock },
+  remote: { label: '远程与微信', title: '企业微信智能机器人双向群聊桥接，以及局域网 / Tailscale 远程控制面', Icon: Radio },
 };
 
-const ORDER: SettingsTab[] = ['general', 'agents', 'collab', 'cli', 'memory'];
+const ORDER: SettingsTab[] = ['general', 'agents', 'collab', 'cli', 'memory', 'automations', 'remote'];
 
 function Count({ n, cls = '', title }: { n: number; cls?: string; title: string }) {
   if (n <= 0) return null;
@@ -120,6 +124,20 @@ export function SettingsHub() {
           <main className="main">
             <MemoryPage />
           </main>
+        </div>
+        <div className="hub-panel" role="tabpanel" hidden={tab !== 'automations'}>
+          {opened.has('automations') && (
+            <main className="main">
+              <AutomationsPage />
+            </main>
+          )}
+        </div>
+        <div className="hub-panel" role="tabpanel" hidden={tab !== 'remote'}>
+          {opened.has('remote') && (
+            <main className="main">
+              <RemoteAccessPage />
+            </main>
+          )}
         </div>
       </div>
     </>

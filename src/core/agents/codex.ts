@@ -172,7 +172,8 @@ export const codexSpec: CliSpec = {
   id: 'codex',
   defaultCommand: 'codex',
   buildArgs(o, extra) {
-    const sandbox = o.permission === 'read' ? 'read-only' : o.permission === 'edit' ? 'workspace-write' : 'danger-full-access';
+    // 有安全护栏时「完全自主」也用 workspace-write 沙箱：只能写项目目录，不能联网（git push 推不出去）
+    const sandbox = o.permission === 'read' ? 'read-only' : o.permission === 'edit' || o.guard?.noBypass ? 'workspace-write' : 'danger-full-access';
     const a = ['exec', '--json', '--skip-git-repo-check', '--cd', o.cwd, '--sandbox', sandbox, '--config', 'approval_policy="never"'];
     if (o.model) a.push('--model', o.model);
     a.push(...extra);

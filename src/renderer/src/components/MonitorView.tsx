@@ -19,7 +19,19 @@ export function MonitorView({ active }: { active: boolean }) {
   if (!framed && (phase === 'starting' || phase === 'running' || phase === 'restarting')) setFramed(true);
 
   let body;
-  if (framed) body = <MonitorFrame active={active} state={state} />;
+  if (bridge?.remote)
+    body = (
+      <div className="monitor-empty">
+        <div className="monitor-card">
+          <span className="monitor-card-icon">
+            <CircleAlert size={20} />
+          </span>
+          <h2>手机上看不了用量</h2>
+          <p className="muted">用量监控跑在电脑上，请在电脑上的 AgentCollab 里打开「用量」查看。</p>
+        </div>
+      </div>
+    );
+  else if (framed) body = <MonitorFrame active={active} state={state} />;
   else if (phase === 'missing') body = <MonitorMissing state={state!} />;
   else if (phase === 'failed' || phase === 'stopped') body = <MonitorFailed state={state!} />;
   else
