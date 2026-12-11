@@ -8,17 +8,47 @@ import type { WeComTemplateCard } from './protocol';
 
 export const statusNames = { idle: '🟢空闲', running: '🟡运行中', waiting: '🟠等待回复' };
 
-export function buildGroupCatalogCard(groups: GroupSummary[], boundGroupId?: string, syncedGroupIds?: Set<string>):
+// SDK 注释：按钮文案建议不超过 10 个字。按码位截断，不会切开表情。
+const BUTTON_TEXT_MAX = 10;
+const buttonText = (text: string) => Array.from(text).slice(0, BUTTON_TEXT_MAX).join('');
+
+function catalogLines(groups: GroupSummary[], boundGroupId?: string, syncedGroupIds?: Set<string>) {
+  return groups.map((g, i) => `${i + 1}. ${g.name} · ${statusNames[g.status]} · ${g.members.length}人` +
+    (g.id === boundGroupId ? ' ★已绑定' : '') + (syncedGroupIds?.has(g.id) ? ' 🔗已建企微群' : ''));
+}
+
+/**
+ * Catalog as Markdown plus a button card. Pass the clicked card's task_id to build the replacement for
+ * aibot_respond_update_msg; WeCom only updates a card whose task_id matches the one it sent.
+ */
+export function buildGroupCatalogCard(groups: GroupSummary[], boundGroupId?: string, syncedGroupIds?: Set<string>, taskId?: string):
 { card?: WeComTemplateCard; markdown: string } {
   if (!groups.length) return { markdown: '暂无项目组，请先在 AgentCollab 中创建项目组。' };
-  const markdown = ['**项目组列表**', ...groups.map((g, i) => `${i + 1}. ${g.name} · ${statusNames[g.status]} · ${g.members.length}人` +
-    (g.id === boundGroupId ? ' ★已绑定' : '') + (syncedGroupIds?.has(g.id) ? ' 🔗已建企微群' : ''))].join('\n');
+  const markdown = ['**项目组列表**', ...catalogLines(groups, boundGroupId, syncedGroupIds)].join('\n');
   const buttons = groups.slice(0, groups.length > 6 ? 5 : 6).map(g => ({
-    text: g.name.slice(0, 16).replace(/[\uD800-\uDBFF]$/, '') || g.id.slice(0, 16), style: g.id === boundGroupId ? 1 : 2, key: 'ac:bind:' + g.id,
+    text: buttonText(g.name) || buttonText(g.id), style: g.id === boundGroupId ? 1 : 2, key: 'ac:bind:' + g.id,
   }));
-  if (groups.length > 6) buttons.push({ text: '查看全部 /groups', style: 2, key: 'ac:list' });
+  if (groups.length > 6) buttons.push({ text: '查看全部', style: 2, key: 'ac:list' });
   return { markdown, card: { card_type: 'button_interaction', main_title: { title: 'AgentCollab 项目组目录',
-    desc: `共 ${groups.length} 个项目组，点击按钮切换当前会话绑定` }, button_list: buttons, task_id: 'ac_cat_' + randomUUID().slice(0, 12) } };
+    desc: `共 ${groups.length} 个项目组，点击按钮切换当前会话绑定` }, button_list: buttons, task_id: taskId || 'ac_cat_' + randomUUID().slice(0, 12) } };
+}
+
+/** Plain-text welcome for enter_chat (msgtype text renders no Markdown). Kept within 2048 bytes. */
+export function buildWelcomeText(groups: GroupSummary[], boundGroupId?: string, syncedGroupIds?: Set<string>, maxBytes = 2048): string {
+  const head = '你好，这里是 AgentCollab。直接发消息就会交给当前会话绑定的项目组。';
+  const tail = '发送 /bind 序号 绑定当前会话，/help 查看全部指令。';
+  if (!groups.length) return `${head}\n暂无项目组，请先在 AgentCollab 中创建项目组。\n/help 查看全部指令。`;
+  const lines = [head, '项目组：'];
+  const rows = catalogLines(groups, boundGroupId, syncedGroupIds);
+  const more = (n: number) => `……共 ${groups.length} 个项目组，发送 /groups 查看全部（还有 ${n} 个）`;
+  const size = (extra: string[]) => Buffer.byteLength([...lines, ...extra, tail].join('\n'));
+  for (let i = 0; i < rows.length; i++) {
+    const rest = rows.length - i - 1;
+    if (size(rest ? [rows[i], more(rest)] : [rows[i]]) > maxBytes) { lines.push(more(rows.length - i)); break; }
+    lines.push(rows[i]);
+  }
+  lines.push(tail);
+  return lines.join('\n');
 }
 
 function splitText(text: string, chars: number, bytes: number): string[] {
@@ -115,5 +145,6 @@ export function formatHistoryReplay(detail: GroupDetail, names: Record<string, s
     items.push(text);
   }
   const text = items.length ? `**📜【${name}】历史记录同步（最近 ${items.length} 条）**\n\n${items.reverse().join('\n\n')}` : '';
-  return { chunks: chunkMarkdownForWeCom(text, opts.maxMsgChars), count: items.length, lastSeq };
+  // `text` lets a sender split for its own channel (the REST fallback allows only 2048 bytes per message).
+  return { text, chunks: chunkMarkdownForWeCom(text, opts.maxMsgChars), count: items.length, lastSeq };
 }

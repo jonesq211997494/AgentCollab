@@ -4,17 +4,28 @@ import { WebSocket } from 'ws';
 import { memberNames } from '../../shared/groups';
 import type { GroupSummary, PushMessage } from '../../shared/types';
 import type { WeComAppSyncConfig, WeComBotConfig, WeComBotConfigPatch, WeComBotStatus, WeComGroupSyncItem, WeComKnownChat, WeComSyncedGroupRecord, WeComSyncResult } from '../../shared/workbench';
-import { DEFAULT_WECOM_API_BASE, deterministicWeComChatId, readCageSshConfig, validateApiUrl, WeComAppApiClient } from './app-api';
+import { APPCHAT_MARKDOWN_MAX_BYTES, DEFAULT_WECOM_API_BASE, deterministicWeComChatId, readCageSshConfig, validateApiUrl, WeComAppApiClient } from './app-api';
 import { handleCommand, handleCardEvent, type CommandContext, type CommandHost, type CommandOutput } from './commands';
-import { buildGroupCatalogCard, chunkMarkdownForWeCom, formatGroupEvent, formatHistoryReplay } from './formatter';
-import { DEFAULT_WS_URL, parseCallback, parseFrame, pingFrame, pushCardFrame, pushFrame, replyCardFrame, replyFrame, subscribeFrame, type Callback, type WeComFrame } from './protocol';
+import { buildGroupCatalogCard, buildWelcomeText, chunkMarkdownForWeCom, formatGroupEvent, formatHistoryReplay } from './formatter';
+import { DEFAULT_WS_URL, eventTypeOf, isRateLimitError, parseCallback, parseFrame, pingFrame, pushCardFrame, pushFrame, replyFrame, subscribeFrame,
+  updateCardFrame, WeComApiError, welcomeFrame, type Callback, type WeComFrame, type WeComTemplateCard } from './protocol';
+import { ChatRateLimiter, WECOM_CHAT_LIMITS, type RateWindow } from './rate-limit';
 
 interface BridgeHost extends CommandHost {
   subscribePush(fn: (msg: PushMessage) => void): () => void;
   onStatusChange(status: WeComBotStatus): void;
 }
-interface Timings { pingIntervalMs: number; reconnectBaseMs: number; reconnectMaxMs: number; ackTimeoutMs: number }
-const timings: Timings = { pingIntervalMs: 30_000, reconnectBaseMs: 2_000, reconnectMaxMs: 30_000, ackTimeoutMs: 10_000 };
+interface Timings {
+  pingIntervalMs: number; reconnectBaseMs: number; reconnectMaxMs: number; ackTimeoutMs: number;
+  /** Welcome text and card updates must reach WeCom within 5 seconds of the event; keep a margin. */
+  passiveWindowMs: number;
+  /** Back-off after a rate-limit error code, doubled on each retry. */
+  rateBackoffMs: number; rateRetries: number;
+  chatLimits: readonly RateWindow[];
+}
+const timings: Timings = { pingIntervalMs: 30_000, reconnectBaseMs: 2_000, reconnectMaxMs: 30_000, ackTimeoutMs: 10_000,
+  passiveWindowMs: 4_500, rateBackoffMs: 60_000, rateRetries: 3, chatLimits: WECOM_CHAT_LIMITS };
+const DISPLACED = '已被另一处的连接顶替（同一个机器人同一时间只能有一个长连接），已停止自动重连。';
 type Config = WeComBotConfig & { appSync: WeComAppSyncConfig; autoPushCatalog: boolean };
 function defaults(): Config {
   return {
@@ -104,9 +115,20 @@ export class WeComBridge {
   private echoes: Echo[] = [];
   private outbound = Promise.resolve();
   private commands = new Map<string, Promise<void>>();
+  // Per-chat send order. Waiting for one chat's rate limit never holds up another chat.
+  private lanes = new Map<string, Promise<void>>();
+  private laneDepth = new Map<string, number>();
+  private readonly limiter: ChatRateLimiter;
+  // Per chat: send times that messages are currently waiting for.
+  private waitingAt = new Map<string, number[]>();
+  private readonly waiters = new Set<() => void>();
+  private displacedAt?: number;
+  private lastRateHitAt?: number;
+  private lastRateHitError?: string;
 
   constructor(private readonly dataDir: string, private readonly host: BridgeHost, timing: Partial<Timings> = {}, private readonly appApi = new WeComAppApiClient()) {
     this.timing = { ...timings, ...timing };
+    this.limiter = new ChatRateLimiter(this.timing.chatLimits);
     this.file = join(dataDir, 'wecom-bot.json');
     try {
       const saved = JSON.parse(readFileSync(this.file, 'utf8'));
@@ -146,12 +168,23 @@ export class WeComBridge {
       authenticated: this.authenticated, hasSecret: Boolean(secret),
       secretMasked: secret.length >= 6 ? `${secret.slice(0, 2)}****${secret.slice(-2)}` : secret ? '****' : undefined,
       knownChats: this.chats, connectedAt: this.connectedAt, lastInboundAt: this.lastInboundAt, lastOutboundAt: this.lastOutboundAt,
+      displacedAt: this.displacedAt, throttle: this.throttleStatus(),
       appSync: { ...publicApp, hasAppSecret: Boolean(appSecret), appSecretMasked: appSecret ? '****' : undefined,
         syncedGroups: this.syncedGroups, lastSyncAt: this.lastSyncAt, lastSyncError: this.lastSyncError, cageVpsIp: this.cageVpsIp },
       stats: this.stats, lastError: this.lastError });
   }
 
   private cageVpsIp = readCageSshConfig()?.vmIp;
+
+  private throttleStatus(): WeComBotStatus['throttle'] {
+    let queued = 0, nextAt: number | undefined;
+    for (const [chat, times] of this.waitingAt) {
+      // The lane's head is one of the waiting messages; everything behind it in the lane waits too.
+      queued += times.length + Math.max(0, (this.laneDepth.get(chat) ?? 0) - 1);
+      nextAt = Math.min(nextAt ?? Infinity, ...times);
+    }
+    return { queued, nextAt, lastHitAt: this.lastRateHitAt, lastHitError: this.lastRateHitError };
+  }
 
   private changed() { this.host.onStatusChange(this.getStatus()); }
   private safeError(error: unknown) {
@@ -172,7 +205,7 @@ export class WeComBridge {
     this.updateSubscription();
     const disabled = old.enabled && !c.enabled;
     if (this.running && (restart || disabled)) this.stop();
-    if (changedLogin) { this.lastError = undefined; this.seen.clear(); }
+    if (changedLogin) { this.lastError = undefined; this.displacedAt = undefined; this.seen.clear(); }
     if (c.botId && c.secret && !disabled && (restart || (c.enabled && (!old.enabled || changedLogin)))) return this.start();
     this.changed();
     return this.getStatus();
@@ -195,6 +228,7 @@ export class WeComBridge {
       this.running = true;
       this.retries = 0;
       this.lastError = undefined;
+      this.displacedAt = undefined;
       this.updateSubscription();
       this.connect();
     }
@@ -204,6 +238,7 @@ export class WeComBridge {
 
   stop(): WeComBotStatus {
     this.running = false;
+    this.displacedAt = undefined;
     clearTimeout(this.reconnect);
     this.updateSubscription();
     const ws = this.socket;
@@ -216,6 +251,8 @@ export class WeComBridge {
   dispose() {
     this.disposed = true;
     this.stop();
+    // Release messages waiting for a rate-limit slot; they see `disposed` and give up.
+    for (const wake of [...this.waiters]) wake();
   }
 
   private updateSubscription() {
@@ -281,7 +318,9 @@ export class WeComBridge {
       const frame = parseFrame(raw.toString());
       if (!frame) return;
       if (typeof frame.errcode === 'number' && frame.headers?.req_id) {
-        this.pending.get(frame.headers.req_id)?.finish(frame.errcode === 0 ? undefined : new Error(frame.errmsg || `企业微信返回错误码 ${frame.errcode}`));
+        this.pending.get(frame.headers.req_id)?.finish(frame.errcode === 0 ? undefined : new WeComApiError(frame.errmsg || `企业微信返回错误码 ${frame.errcode}`, frame.errcode));
+      } else if (frame.cmd === 'aibot_event_callback' && eventTypeOf(frame) === 'disconnected_event') {
+        this.displaced(ws);
       } else if (this.authenticated && (frame.cmd === 'aibot_msg_callback' || frame.cmd === 'aibot_event_callback')) {
         const cb = parseCallback(frame);
         if (cb) this.inbound(ws, cb, frame.cmd === 'aibot_event_callback');
@@ -294,6 +333,20 @@ export class WeComBridge {
       this.scheduleReconnect();
       this.changed();
     });
+  }
+
+  // A new connection for the same bot took over: WeCom sends disconnected_event to the old one, then closes it.
+  // Reconnecting would kick the other side off in turn, so two machines would keep kicking each other.
+  // Stay stopped until the user reconnects by hand.
+  private displaced(ws: WebSocket) {
+    this.running = false;
+    this.displacedAt = Date.now();
+    this.lastError = DISPLACED;
+    clearTimeout(this.reconnect);
+    this.resetConnection();
+    ws.terminate();
+    this.updateSubscription();
+    this.changed();
   }
 
   private request(ws: WebSocket, frame: WeComFrame, onAck?: () => void): Promise<void> {
@@ -319,12 +372,13 @@ export class WeComBridge {
 
   private inbound(ws: WebSocket, cb: Callback, event: boolean) {
     if (event && cb.eventType !== 'enter_chat' && cb.eventType !== 'template_card_event') return;
+    const deadline = Date.now() + this.timing.passiveWindowMs;
     if (!this.allowed(cb)) {
       if (Date.now() - this.lastDeniedLog > 60_000) {
         this.lastDeniedLog = Date.now();
         console.warn('[wecom] 已拒绝来自白名单外用户的回调');
       }
-      if (!event) this.reply(ws, cb.reqId, '当前用户不在白名单中，请联系管理员。');
+      if (!event) this.reply(ws, cb.chatId, cb.reqId, '当前用户不在白名单中，请联系管理员。');
       return;
     }
     if (cb.msgId && this.seen.has(cb.msgId)) return;
@@ -333,7 +387,7 @@ export class WeComBridge {
     try { this.persist(this.config, [chat, ...this.chats.filter(c => c.chatId !== cb.chatId)].slice(0, 50)); }
     catch (error) {
       this.lastError = this.safeError(error);
-      if (!event) this.reply(ws, cb.reqId, '会话保存失败，请稍后重试。');
+      if (!event) this.reply(ws, cb.chatId, cb.reqId, '会话保存失败，请稍后重试。');
       this.changed();
       return;
     }
@@ -344,21 +398,15 @@ export class WeComBridge {
     this.lastInboundAt = now;
     this.stats.inboundCount++;
     this.changed();
-    if (event && cb.eventType === 'enter_chat') {
-      void this.host.listGroups().then(async groups => {
-        if (!groups.length || ws !== this.socket || !this.allowed(cb)) return;
-        const catalog = buildGroupCatalogCard(groups, this.config.chatBindings[cb.chatId] ?? this.config.defaultGroupId, this.syncedIds());
-        await this.deliverCatalog(ws, cb.chatId, catalog, cb.reqId);
-      }).catch(error => { if (ws === this.socket) { this.lastError = this.safeError(error); this.changed(); } });
-      return;
-    }
+    if (event && cb.eventType === 'enter_chat') return this.welcome(ws, cb, deadline);
 
     // Keep /bind, subsequent messages and approvals in arrival order for each chat.
     // A slow Cage lookup or disk operation must not consume WeCom's 5s passive reply window.
+    // Card clicks get no stream reply: their only passive answer is the card update.
     let deferred = false;
-    const timer = setTimeout(() => {
+    const timer = event ? undefined : setTimeout(() => {
       deferred = true;
-      this.reply(ws, cb.reqId, '已收到，正在处理。结果会发到当前会话。');
+      this.reply(ws, cb.chatId, cb.reqId, '已收到，正在处理。结果会发到当前会话。');
     }, 3000);
     const work = (this.commands.get(cb.chatId) ?? Promise.resolve()).then(async () => {
       if (ws !== this.socket || !this.authenticated || !this.allowed(cb)) return;
@@ -380,18 +428,26 @@ export class WeComBridge {
       if (ws !== this.socket || !this.authenticated || !this.allowed(cb)) return;
       clearTimeout(timer);
       const { text, card, followUpChunks } = typeof result === 'string' ? { text: result, card: undefined, followUpChunks: undefined } : result;
+      if (event) {
+        // Replace the clicked card (WeCom only accepts this within 5 seconds and with the clicked card's task_id),
+        // then push the confirmation as an ordinary message.
+        if (card && cb.taskId) void this.respondInTime(ws, cb.chatId, updateCardFrame(cb.reqId, { ...card, task_id: cb.taskId }), deadline, '更新卡片');
+        void this.dispatch(cb.chatId, async () => {
+          await this.sendText(cb.chatId, text);
+          await this.sendChunks(cb.chatId, followUpChunks ?? []);
+        }).catch(error => this.report(error));
+        return;
+      }
       const chunks = chunkMarkdownForWeCom(text, this.config.maxMsgChars);
-      if (!deferred) this.reply(ws, cb.reqId, chunks.shift()!);
+      if (!deferred) this.reply(ws, cb.chatId, cb.reqId, chunks.shift()!);
       chunks.push(...(followUpChunks ?? []));
-      if (chunks.length || card) this.background(async () => {
+      if (chunks.length || card) void this.dispatch(cb.chatId, async () => {
         if (ws !== this.socket || !this.allowed(cb)) return;
         await this.sendChunks(cb.chatId, chunks);
         // Commands already supplied the complete Markdown catalog, including entries beyond the six-button cap.
-        if (card) {
-          try { await this.request(ws, pushCardFrame(cb.chatId, cb.chatType, card)); this.sent(); }
-          catch { /* The text response above is the fallback for clients that reject cards. */ }
-        }
-      });
+        // The text response above is the fallback for clients that reject cards.
+        if (card) await this.pushCard(cb.chatId, card).catch(() => {});
+      }).catch(error => this.report(error));
     }).catch(error => {
       if (ws === this.socket) { this.lastError = this.safeError(error); this.changed(); }
     }).finally(() => {
@@ -401,14 +457,98 @@ export class WeComBridge {
     this.commands.set(cb.chatId, work);
   }
 
-  private reply(ws: WebSocket, reqId: string, text: string) {
-    if (ws !== this.socket || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify(replyFrame(reqId, text)), error => {
-      if (ws !== this.socket) return;
-      if (error) this.lastError = this.safeError(error);
-      else { this.stats.outboundCount++; this.lastOutboundAt = Date.now(); }
+  // enter_chat（用户当天首次进入单聊）：5 秒内用 aibot_respond_welcome_msg 回欢迎语（官方示例只有 text），
+  // 目录卡片另用 aibot_send_msg 主动推送。没给机器人发过消息的用户收不到主动推送，所以欢迎语本身就列出项目组。
+  private welcome(ws: WebSocket, cb: Callback, deadline: number) {
+    void this.host.listGroups().then(async groups => {
+      if (ws !== this.socket || !this.allowed(cb)) return;
+      const bound = this.config.chatBindings[cb.chatId] ?? this.config.defaultGroupId;
+      const synced = this.syncedIds();
+      const catalog = buildGroupCatalogCard(groups, bound, synced);
+      const welcomed = await this.respondInTime(ws, cb.chatId, welcomeFrame(cb.reqId, buildWelcomeText(groups, bound, synced)), deadline, '发送欢迎语');
+      if (ws !== this.socket || !this.allowed(cb)) return;
+      if (!welcomed) return this.deliverCatalog(cb.chatId, catalog);
+      if (catalog.card) await this.dispatch(cb.chatId, () => this.pushCard(cb.chatId, catalog.card!)).catch(() => {});
+    }).catch(error => { if (ws === this.socket) this.report(error); });
+  }
+
+  /** Passive reply that is only valid for a few seconds (welcome text, card update). */
+  private async respondInTime(ws: WebSocket, chatId: string, frame: WeComFrame, deadline: number, action: string) {
+    try {
+      if (!await this.slot(chatId, deadline)) throw new Error('该会话已达到企业微信频率上限，无法在 5 秒内回复');
+      if (ws !== this.socket) return false;
+      await this.request(ws, frame);
+      this.sent();
+      return true;
+    } catch (error) {
+      if (isRateLimitError(error)) this.rateLimited(chatId, error, 0, false);
+      if (ws === this.socket && !this.disposed) { this.lastError = `${action}失败：${this.safeError(error)}`; this.changed(); }
+      return false;
+    }
+  }
+
+  // Passive stream replies count towards the per-chat limit too. Their req_id stays valid long enough to wait.
+  private reply(ws: WebSocket, chatId: string, reqId: string, text: string) {
+    void this.slot(chatId).then(() => {
+      if (ws !== this.socket || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify(replyFrame(reqId, text)), error => {
+        if (ws !== this.socket) return;
+        if (error) this.lastError = this.safeError(error);
+        else { this.stats.outboundCount++; this.lastOutboundAt = Date.now(); }
+        this.changed();
+      });
+    }, () => {});
+  }
+
+  /**
+   * Waits for this chat's next free send slot (30 per minute, 1000 per hour, shared by replies and pushes).
+   * With `latest`, gives up (returns false, nothing reserved) when no slot is free by then.
+   */
+  private async slot(chatId: string, latest?: number): Promise<boolean> {
+    if (this.disposed) throw new Error('企业微信桥接已关闭');
+    const at = this.limiter.reserve(chatId, latest);
+    if (at === undefined) return false;
+    if (at > Date.now()) {
+      const times = this.waitingAt.get(chatId) ?? [];
+      times.push(at);
+      this.waitingAt.set(chatId, times);
       this.changed();
-    });
+      try {
+        await new Promise<void>(resolve => {
+          const wake = () => { clearTimeout(timer); this.waiters.delete(wake); resolve(); };
+          const timer = setTimeout(wake, at - Date.now());
+          this.waiters.add(wake);
+        });
+      } finally {
+        times.splice(times.indexOf(at), 1);
+        if (!times.length) this.waitingAt.delete(chatId);
+        if (!this.disposed) this.changed();
+      }
+      if (this.disposed) throw new Error('企业微信桥接已关闭');
+    }
+    return true;
+  }
+
+  /** Shows the latest WeCom rate-limit error in the status. */
+  private noteRateHit(error: WeComApiError) {
+    const message = this.safeError(error);
+    this.lastRateHitAt = Date.now();
+    this.lastRateHitError = message.includes(String(error.code)) ? message : `${message}（错误码 ${error.code}）`;
+    this.changed();
+  }
+
+  /** Records a WeCom rate-limit error, holds the chat back, and says whether to try again. */
+  private rateLimited(chatId: string, error: unknown, attempt: number, retry = true) {
+    if (!isRateLimitError(error)) return false;
+    this.limiter.block(chatId, Date.now() + this.timing.rateBackoffMs * 2 ** attempt);
+    this.noteRateHit(error);
+    return retry && attempt < this.timing.rateRetries && !this.disposed;
+  }
+
+  private report(error: unknown) {
+    if (this.disposed) return;
+    this.lastError = this.safeError(error);
+    this.changed();
   }
 
   private recordEcho(groupId: string, text: string) {
@@ -434,16 +574,38 @@ export class WeComBridge {
     return this.chats.filter(c => !this.config.chatBindings[c.chatId]).map(c => c.chatId);
   }
 
-  private enqueue(job: () => Promise<void>) {
+  private enqueue<T>(job: () => Promise<T>) {
     const next = this.outbound.then(job);
-    this.outbound = next.catch(() => {});
+    this.outbound = next.then(() => {}, () => {});
     return next;
   }
 
   private background(job: () => Promise<void>) {
-    void this.enqueue(job).catch(error => {
-      if (!this.disposed) { this.lastError = this.safeError(error); this.changed(); }
+    void this.enqueue(job).catch(error => this.report(error));
+  }
+
+  /** Runs `job` after every earlier job for this chat, so a chat's messages keep their order. */
+  private lane<T>(id: string, job: () => Promise<T>): Promise<T> {
+    this.laneDepth.set(id, (this.laneDepth.get(id) ?? 0) + 1);
+    if (this.waitingAt.has(id)) this.changed();
+    const run = (this.lanes.get(id) ?? Promise.resolve()).then(job);
+    const tail = run.then(() => {}, () => {});
+    this.lanes.set(id, tail);
+    void tail.then(() => {
+      const depth = (this.laneDepth.get(id) ?? 1) - 1;
+      if (depth) this.laneDepth.set(id, depth); else this.laneDepth.delete(id);
+      if (this.lanes.get(id) === tail) this.lanes.delete(id);
     });
+    return run;
+  }
+
+  /**
+   * Hands `job` to the chat's lane in the shared dispatch order (after group events that are still being
+   * formatted), then waits for it to be delivered. The shared queue never waits for the delivery itself.
+   */
+  private async dispatch(id: string, job: () => Promise<void>) {
+    const { done } = await this.enqueue(async () => ({ done: this.lane(id, job) }));
+    await done;
   }
 
   private sent() {
@@ -452,24 +614,73 @@ export class WeComBridge {
     this.changed();
   }
 
-  private async sendToChat(id: string, chunk: string, groupId?: string) {
-    let failure: unknown = new Error('企业微信尚未连接或认证');
-    if (this.disposed) throw failure;
-    if (this.socket && this.authenticated) {
-      const type = this.chats.find(c => c.chatId === id)?.chatType ?? 'group';
-      try { await this.request(this.socket, pushFrame(id, type, chunk)); this.sent(); return; }
-      catch (error) { failure = error; }
-    }
+  private chatType(id: string) { return this.chats.find(c => c.chatId === id)?.chatType ?? 'group'; }
+  private restTarget(id: string, groupId?: string) {
     const group = groupId ?? this.config.chatBindings[id];
-    if (this.disposed || !this.config.appSync.enabled || !group || this.syncedGroups[group]?.chatId !== id) throw failure;
-    await this.appApi.sendAppChatMarkdown(this.config.appSync, id, chunk);
-    this.sent();
+    return !this.disposed && this.config.appSync.enabled && Boolean(group) && this.syncedGroups[group!]?.chatId === id;
   }
 
-  private async sendChunks(id: string, chunks: string[], groupId?: string) {
+  /** Split for the channel that will carry it: the long connection takes 20480 bytes, appchat/send only 2048. */
+  private chunksFor(text: string) {
+    if (this.socket && this.authenticated) return chunkMarkdownForWeCom(text, this.config.maxMsgChars);
+    return chunkMarkdownForWeCom(text, Math.min(this.config.maxMsgChars, APPCHAT_MARKDOWN_MAX_BYTES), APPCHAT_MARKDOWN_MAX_BYTES);
+  }
+
+  private async sendText(id: string, text: string, groupId?: string, keep?: () => boolean) {
+    await this.sendChunks(id, this.chunksFor(text), groupId, keep);
+  }
+
+  private async sendChunks(id: string, chunks: string[], groupId?: string, keep: () => boolean = () => true) {
     for (const chunk of chunks) {
+      if (!keep()) return;
       await this.sendToChat(id, chunk, groupId);
     }
+  }
+
+  private async sendToChat(id: string, chunk: string, groupId?: string) {
+    for (let attempt = 0; ; attempt++) {
+      if (this.disposed) throw new Error('企业微信尚未连接或认证');
+      let failure: unknown = new Error('企业微信尚未连接或认证');
+      const ws = this.socket;
+      if (ws && this.authenticated) {
+        await this.slot(id);
+        try { await this.request(ws, pushFrame(id, this.chatType(id), chunk)); this.sent(); return; }
+        catch (error) { failure = error; }
+      }
+      if (this.restTarget(id, groupId)) {
+        // A chunk sized for the long connection is split again for appchat/send (2048 bytes).
+        const parts = Buffer.byteLength(chunk) <= APPCHAT_MARKDOWN_MAX_BYTES ? [chunk]
+          : chunkMarkdownForWeCom(chunk, APPCHAT_MARKDOWN_MAX_BYTES, APPCHAT_MARKDOWN_MAX_BYTES);
+        // The app channel has its own limits, so a long-connection rate limit does not hold it back.
+        if (isRateLimitError(failure)) this.noteRateHit(failure);
+        for (const part of parts) {
+          await this.withRateLimit(id, async () => {
+            await this.appApi.sendAppChatMarkdown(this.config.appSync, id, part);
+            this.sent();
+          });
+        }
+        return;
+      }
+      if (!this.rateLimited(id, failure, attempt)) throw failure;
+    }
+  }
+
+  private async withRateLimit(id: string, send: () => Promise<void>, retry = true) {
+    for (let attempt = 0; ; attempt++) {
+      await this.slot(id);
+      try { return await send(); }
+      catch (error) { if (!this.rateLimited(id, error, attempt, retry)) throw error; }
+    }
+  }
+
+  /** Cards only travel over the long connection. A failure is left to the caller's Markdown fallback. */
+  private pushCard(id: string, card: WeComTemplateCard) {
+    return this.withRateLimit(id, async () => {
+      const ws = this.socket;
+      if (!ws || !this.authenticated) throw new Error('企业微信尚未连接或认证');
+      await this.request(ws, pushCardFrame(id, this.chatType(id), card));
+      this.sent();
+    }, false);
   }
 
   private onPush(msg: PushMessage) {
@@ -489,18 +700,9 @@ export class WeComBridge {
         events.map(e => formatGroupEvent(e, config.name, names, this.config));
       for (const text of texts) {
         if (!text) continue;
-        const chunks = chunkMarkdownForWeCom(text, this.config.maxMsgChars);
         for (const id of ids) {
-          try {
-            for (const chunk of chunks) {
-              if (!this.targets(msg.groupId).includes(id)) break;
-              await this.sendToChat(id, chunk, msg.groupId);
-            }
-          }
-          catch (error) {
-            this.lastError = this.safeError(error);
-            this.changed();
-          }
+          const keep = () => this.targets(msg.groupId).includes(id);
+          void this.lane(id, () => this.sendText(id, text, msg.groupId, keep)).catch(error => this.report(error));
         }
       }
     });
@@ -508,18 +710,15 @@ export class WeComBridge {
 
   private syncedIds() { return new Set(Object.keys(this.syncedGroups)); }
 
-  private async deliverCatalog(ws: WebSocket, id: string, catalog: ReturnType<typeof buildGroupCatalogCard>, reqId?: string) {
-    const type = this.chats.find(c => c.chatId === id)?.chatType ?? 'group';
-    if (catalog.card) {
-      try {
-        await this.request(ws, reqId ? replyCardFrame(reqId, catalog.card) : pushCardFrame(id, type, catalog.card));
-        this.sent();
-        return;
-      } catch (error) { if (ws !== this.socket) throw error; }
-    }
-    const chunks = chunkMarkdownForWeCom(catalog.markdown, this.config.maxMsgChars);
-    if (reqId && chunks.length) this.reply(ws, reqId, chunks.shift()!);
-    await this.sendChunks(id, chunks);
+  /** Pushes the catalog card, falling back to the Markdown list when the card is rejected. */
+  private deliverCatalog(id: string, catalog: ReturnType<typeof buildGroupCatalogCard>) {
+    return this.dispatch(id, async () => {
+      if (catalog.card) {
+        try { await this.pushCard(id, catalog.card); return; }
+        catch (error) { if (!this.socket || !this.authenticated) throw error; }
+      }
+      await this.sendText(id, catalog.markdown);
+    });
   }
 
   private async history(groupId: string, count = this.config.appSync.replayHistoryCount || 8, afterSeq?: number) {
@@ -533,7 +732,7 @@ export class WeComBridge {
       const chatId = opts.chatId?.trim() || this.syncedGroups[groupId]?.chatId || this.targets(groupId)[0] || this.chats[0]?.chatId;
       if (!chatId) throw new Error('尚无可用会话，请先同步项目组或绑定企业微信会话。');
       const replay = await this.history(groupId, opts.count);
-      await this.enqueue(() => this.sendChunks(chatId, replay.chunks, groupId));
+      await this.dispatch(chatId, () => this.sendText(chatId, replay.text, groupId));
       return { ok: true, count: replay.count };
     } catch (error) { return { ok: false, count: 0, error: this.safeError(error) }; }
   }
@@ -568,7 +767,7 @@ export class WeComBridge {
     const item: WeComGroupSyncItem = { groupId: group.id, groupName: group.name, action, chatId };
     if (replayHistory && cfg.replayHistoryCount > 0) {
       const replay = await this.history(group.id, cfg.replayHistoryCount, record.replayedSeq);
-      await this.enqueue(() => this.sendChunks(chatId, replay.chunks, group.id));
+      await this.dispatch(chatId, () => this.sendText(chatId, replay.text, group.id));
       item.replayedCount = replay.count;
       if (replay.lastSeq !== undefined) {
         record.replayedSeq = replay.lastSeq;
@@ -602,7 +801,7 @@ export class WeComBridge {
         const singles = this.chats.filter(c => c.chatType === 'single');
         for (const chat of singles.length ? singles : this.chats) {
           const catalog = buildGroupCatalogCard(groups, this.config.chatBindings[chat.chatId], this.syncedIds());
-          try { await this.deliverCatalog(ws, chat.chatId, catalog); }
+          try { await this.deliverCatalog(chat.chatId, catalog); }
           catch (err) { error = this.safeError(err); }
         }
         for (const g of groups) items.push({ groupId: g.id, groupName: g.name, action: error ? 'failed' : 'catalog', error });
@@ -637,7 +836,7 @@ export class WeComBridge {
         if (ws !== this.socket || !this.config.autoPushCatalog) return;
         const groups = await this.host.listGroups();
         for (const chat of this.chats.filter(c => c.chatType === 'single')) {
-          try { await this.deliverCatalog(ws, chat.chatId, buildGroupCatalogCard(groups, this.config.chatBindings[chat.chatId], this.syncedIds())); }
+          try { await this.deliverCatalog(chat.chatId, buildGroupCatalogCard(groups, this.config.chatBindings[chat.chatId], this.syncedIds())); }
           catch (err) { report(err); }
         }
       }).catch(report);
@@ -650,8 +849,7 @@ export class WeComBridge {
     const id = chatId?.trim() || Object.keys(this.config.chatBindings)[0] || this.chats[0]?.chatId;
     if (!id) return { ok: false, error: '尚无可用会话，请先在企业微信中给机器人发消息。' };
     try {
-      const chunks = chunkMarkdownForWeCom(text?.trim() || '✅ AgentCollab 企业微信测试推送', this.config.maxMsgChars);
-      await this.enqueue(() => this.sendChunks(id, chunks));
+      await this.dispatch(id, () => this.sendText(id, text?.trim() || '✅ AgentCollab 企业微信测试推送'));
       return { ok: true };
     } catch (error) { return { ok: false, error: this.safeError(error) }; }
   }

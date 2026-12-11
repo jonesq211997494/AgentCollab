@@ -78,7 +78,7 @@ function matchAnswer(input: string, options: { id: string; label: string }[]) {
   if (match) return { option: match.option, note: input.slice(match.key.length).trim() || undefined };
 }
 
-async function bindGroup(host: CommandHost, ctx: CommandContext, target: GroupSummary, history: boolean): Promise<CommandOutput> {
+async function bindGroup(host: CommandHost, ctx: CommandContext, target: GroupSummary, history: boolean): Promise<{ text: string; followUpChunks: string[] }> {
   const { config } = await host.getGroup(target.id);
   ctx.checkActive();
   ctx.bind(target.id);
@@ -88,12 +88,21 @@ async function bindGroup(host: CommandHost, ctx: CommandContext, target: GroupSu
   return { text, followUpChunks };
 }
 
-export async function handleCardEvent(host: CommandHost, ctx: CommandContext, eventKey: string): Promise<CommandOutput> {
+/**
+ * A card button click. The returned card is the catalog after the click (the new binding marked as selected)
+ * so the bridge can replace the clicked card with aibot_respond_update_msg; the text goes out as a push.
+ */
+export async function handleCardEvent(host: CommandHost, ctx: CommandContext, eventKey: string):
+Promise<{ text: string; card?: WeComTemplateCard; followUpChunks?: string[] }> {
   const groups = await host.listGroups();
   ctx.checkActive();
-  if (eventKey === 'ac:list') return buildGroupCatalogCard(groups, ctx.groupId, ctx.syncedGroupIds).markdown;
   const target = eventKey.startsWith('ac:bind:') && groups.find(g => g.id === eventKey.slice('ac:bind:'.length));
-  return target ? bindGroup(host, ctx, target, true) : '目录已更新，请使用 /groups 重新选择项目组。';
+  if (!target) {
+    const catalog = buildGroupCatalogCard(groups, ctx.groupId, ctx.syncedGroupIds);
+    return { text: eventKey === 'ac:list' ? catalog.markdown : '目录已更新，请使用 /groups 重新选择项目组。', card: catalog.card };
+  }
+  const bound = await bindGroup(host, ctx, target, true);
+  return { ...bound, card: buildGroupCatalogCard(groups, target.id, ctx.syncedGroupIds).card };
 }
 
 export async function handleCommand(host: CommandHost, ctx: CommandContext, raw: string): Promise<CommandOutput> {

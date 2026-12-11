@@ -674,7 +674,13 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
     ? { label: '已鉴权在线', cls: 'ok' }
     : status?.running
       ? { label: '连接中', cls: 'warn' }
-      : { label: '已断开', cls: 'cx-simple' };
+      : status?.displacedAt
+        ? { label: '已被顶替', cls: 'warn' }
+        : { label: '已断开', cls: 'cx-simple' };
+
+  const throttle = status?.throttle;
+  // 最近一小时内被企业微信限流过，或还有消息在排队，就提示出来
+  const showThrottle = Boolean(throttle && (throttle.queued > 0 || (throttle.lastHitAt && Date.now() - throttle.lastHitAt < 3_600_000)));
 
   const hasStats = Boolean(
     status &&
@@ -747,10 +753,49 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
           </div>
         )}
 
-        {status?.lastError && (
-          <div className="banner error small">
+        {status?.displacedAt ? (
+          <div className="banner warn small">
             <CircleAlert size={15} />
-            <span>{status.lastError}</span>
+            <span>
+              {fmtTime(status.displacedAt)} 被另一处的连接顶替：同一个企业微信机器人同一时间只能有一个长连接，
+              另一台电脑或程序用同一个 Bot ID 连上后，这里就被企业微信断开了。为免两边互相踢下线，已停止自动重连。
+              确认另一处已不再使用这个机器人后，再手动重新连接。
+              <button
+                type="button"
+                className="btn xs banner-btn"
+                onClick={() => void handleToggleConnection()}
+                disabled={busy}
+              >
+                {toggling ? <Spinner size={12} /> : <RotateCcw size={12} />}
+                重新连接
+              </button>
+            </span>
+          </div>
+        ) : (
+          status?.lastError && (
+            <div className="banner error small">
+              <CircleAlert size={15} />
+              <span>{status.lastError}</span>
+            </div>
+          )
+        )}
+
+        {showThrottle && throttle && (
+          <div className="banner warn small">
+            <Info size={15} />
+            <span>
+              {throttle.queued > 0
+                ? `因频率限制，有 ${throttle.queued} 条消息在排队${throttle.nextAt ? `，下一条约 ${new Date(throttle.nextAt).toLocaleTimeString('zh-CN', { hour12: false })} 发出` : ''}。`
+                : '最近触发过企业微信频率限制。'}
+              企业微信规定每个会话每分钟最多 30 条、每小时最多 1000 条（被动回复也算），超出的消息会自动延后发送，不会丢弃。
+              {throttle.lastHitAt && (
+                <>
+                  <br />
+                  上次被企业微信限流：{relTime(throttle.lastHitAt)}
+                  {throttle.lastHitError ? `（${throttle.lastHitError}）` : ''}。
+                </>
+              )}
+            </span>
           </div>
         )}
 

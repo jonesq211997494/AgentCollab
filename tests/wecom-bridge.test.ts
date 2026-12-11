@@ -8,8 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WeComBridge } from '../src/core/wecom/bridge';
 import { deterministicWeComChatId, readCageSshConfig, WeComAppApiClient } from '../src/core/wecom/app-api';
 import { stripLeadingBotMention } from '../src/core/wecom/commands';
-import { buildGroupCatalogCard, chunkMarkdownForWeCom, formatGroupEvent, formatHistoryReplay } from '../src/core/wecom/formatter';
+import { buildGroupCatalogCard, buildWelcomeText, chunkMarkdownForWeCom, formatGroupEvent, formatHistoryReplay } from '../src/core/wecom/formatter';
 import { DEFAULT_WS_URL, parseCallback, parseFrame, type WeComFrame, type WeComTemplateCard } from '../src/core/wecom/protocol';
+import { ChatRateLimiter } from '../src/core/wecom/rate-limit';
 import { REPORTER_PID } from '../src/shared/groups';
 import { PLANNER_PID, SUPERVISOR_PID } from '../src/shared/oversight';
 import { CHOOSER_PID, GROWTH_PID_PREFIX } from '../src/shared/staff';
@@ -43,6 +44,7 @@ describe('WeCom protocol and formatting', () => {
     expect(cb({ msgtype: 'mixed', mixed: { msg_item: [{ msgtype: 'text', text: { content: '截图' } }, { msgtype: 'image' }] } })?.text).toBe('截图\n[图片]');
     expect(cb({ msgtype: 'file' })?.text).toBe('[收到文件]');
     expect(cb({ msgtype: 'image' })?.text).toBe('[收到图片]');
+    expect(cb({ msgtype: 'video', video: { url: 'https://example.test/v' } })?.text).toBe('[收到视频]');
     expect(cb({ msgtype: 'mixed', mixed: null })?.text).toBe('');
     expect(cb({ chattype: 'group' })).toBeUndefined();
   });
@@ -106,7 +108,7 @@ describe('WeCom protocol and formatting', () => {
 interface Received extends WeComFrame {
   headers: { req_id: string };
   body?: { stream?: { id: string; finish: boolean; content: string }; markdown?: { content: string }; chatid?: string; chat_type?: number;
-    msgtype?: string; template_card?: WeComTemplateCard };
+    msgtype?: string; template_card?: WeComTemplateCard; text?: { content: string }; response_type?: string; userids?: string[] };
 }
 async function gateway() {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -135,12 +137,14 @@ async function gateway() {
       from: { userid: 'li', name: '小李' }, msgtype: 'text', text: { content: text }, ...overrides } }));
     return id;
   };
-  const reply = async (id: string) => {
+  // The frame the bridge sent with this req_id and command (respond_msg, respond_welcome_msg, respond_update_msg).
+  const frame = async (id: string, cmd = 'aibot_respond_msg') => {
     let result: Received | undefined;
-    await vi.waitFor(() => { result = frames.find(f => f.cmd === 'aibot_respond_msg' && f.headers.req_id === id); expect(result).toBeDefined(); }, poll);
+    await vi.waitFor(() => { result = frames.find(f => f.cmd === cmd && f.headers.req_id === id); expect(result).toBeDefined(); }, poll);
     return result!;
   };
-  return { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`, ack, sockets, hooks, frames, send, reply,
+  const reply = (id: string) => frame(id);
+  return { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`, ack, sockets, hooks, frames, send, reply, frame,
     command: async (s: string, overrides?: Record<string, unknown>) => (await reply(send(s, overrides))).body!.stream!.content,
     pushes: () => frames.filter(f => f.cmd === 'aibot_send_msg') };
 }
@@ -178,9 +182,9 @@ function fixture(dir = tempDir(), timing: Partial<NonNullable<ConstructorParamet
   return { bridge, dir, host, groups, emit, listeners,
     events: (id: string, ...events: GroupEventBody[]) => emit({ kind: 'groupEvents', groupId: id, events: events.map(stamp) }) };
 }
-async function connected(patch: WeComBotConfigPatch = {}) {
+async function connected(patch: WeComBotConfigPatch = {}, timing: Parameters<typeof fixture>[1] = {}) {
   const gw = await gateway();
-  const f = fixture();
+  const f = fixture(undefined, timing);
   f.bridge.saveConfig({ botId: 'bot', secret: 'test-secret', wsUrl: gw.url, enabled: true, ...patch });
   await vi.waitFor(() => expect(f.bridge.getStatus().authenticated).toBe(true), poll);
   return { ...f, gw };
@@ -471,7 +475,9 @@ describe('WeCom self-built app sync', () => {
     const { card, markdown } = buildGroupCatalogCard(groups, '0', new Set(['6']));
     expect(card?.button_list).toHaveLength(6);
     expect(card?.button_list[0]).toMatchObject({ key: 'ac:bind:0', style: 1 });
-    expect(card?.button_list.every(b => b.text.length <= 16)).toBe(true);
+    // SDK: button text should stay within about 10 characters. Count code points so emoji are never split.
+    expect(card?.button_list.slice(0, 5).map(b => b.text)).toEqual(Array(5).fill('📚'.repeat(10)));
+    expect(card?.button_list.every(b => Array.from(b.text).length <= 10)).toBe(true);
     expect(card?.button_list.at(-1)?.key).toBe('ac:list');
     expect(card?.task_id).toMatch(/^ac_cat_.{12}$/);
     expect(markdown).toContain('★已绑定');
@@ -646,28 +652,66 @@ describe('WeCom interactive catalog and history', () => {
     expect(gw.pushes().every(f => f.body?.chatid === 'li')).toBe(true);
   });
 
-  it('syncs cards to DMs, handles enter_chat and click-to-bind without chatid, and replays on commands', async () => {
+  it('welcomes enter_chat with text, pushes the card, updates the clicked card in place and replays on commands', async () => {
     const { gw, bridge, groups } = await connected();
     gw.hooks.onFrame = (ws, f) => gw.ack(ws, f);
     groups[0].events.push(stamp(message('原始指令'), 1), stamp(turn('arch', '已处理'), 2));
     const dm = { chatid: undefined, chattype: 'single', from: { userid: 'li' } };
     const sendEvent = (event: object) => gw.send('', { ...dm, event }, 'aibot_event_callback');
     await gw.command('/help');
-    const enter = await gw.reply(sendEvent({ eventtype: 'enter_chat' }));
-    expect(enter.body?.template_card).toMatchObject({ card_type: 'button_interaction', button_list: [
-      { key: 'ac:bind:g1' }, { key: 'ac:bind:g2' }] });
+    // enter_chat: welcome text over aibot_respond_welcome_msg with the event's req_id, never aibot_respond_msg.
+    const enterId = sendEvent({ eventtype: 'enter_chat' });
+    const welcome = await gw.frame(enterId, 'aibot_respond_welcome_msg');
+    expect(welcome.body).toMatchObject({ msgtype: 'text', text: { content: expect.stringContaining('1. 登录项目 · 🟢空闲 · 1人') } });
+    expect(welcome.body!.text!.content).toContain('/bind 序号');
+    await vi.waitFor(() => expect(gw.pushes().at(-1)?.body?.msgtype).toBe('template_card'), poll);
+    expect(gw.frames.filter(f => f.headers.req_id === enterId)).toHaveLength(1);
+    const pushed = gw.pushes().at(-1)!.body!;
+    expect(pushed).toMatchObject({ chatid: 'li', chat_type: 1, template_card: { card_type: 'button_interaction', button_list: [
+      { key: 'ac:bind:g1', style: 2 }, { key: 'ac:bind:g2', style: 2 }] } });
     expect((await bridge.syncGroups()).items.map(i => i.action)).toEqual(['catalog', 'catalog']);
-    expect(gw.pushes().map(f => f.body?.chatid)).toEqual(['li']);
-    const event = { eventtype: 'template_card_event', template_card_event: { event_key: 'ac:bind:g1', task_id: enter.body!.template_card!.task_id } };
-    expect(parseCallback({ headers: { req_id: 'x' }, body: { ...dm, event } })).toMatchObject({ chatId: 'li', eventKey: 'ac:bind:g1', taskId: event.template_card_event.task_id });
-    const click = await gw.reply(sendEvent(event));
-    expect(click.body?.stream?.content).toContain('@架构师');
+    expect(gw.pushes().map(f => f.body?.chatid)).toEqual(['li', 'li']);
+
+    // template_card_event: replace the clicked card (same task_id, new binding selected), confirm with a push.
+    const taskId = pushed.template_card!.task_id;
+    const event = { eventtype: 'template_card_event', template_card_event: { event_key: 'ac:bind:g1', task_id: taskId } };
+    expect(parseCallback({ headers: { req_id: 'x' }, body: { ...dm, event } })).toMatchObject({ chatId: 'li', eventKey: 'ac:bind:g1', taskId });
+    const clickId = sendEvent(event);
+    const update = await gw.frame(clickId, 'aibot_respond_update_msg');
+    expect(update.body).toMatchObject({ response_type: 'update_template_card', template_card: { task_id: taskId, card_type: 'button_interaction',
+      button_list: [{ key: 'ac:bind:g1', style: 1 }, { key: 'ac:bind:g2', style: 2 }] } });
+    expect(update.body).not.toHaveProperty('userids');
     expect(bridge.getStatus().chatBindings.li).toBe('g1');
     await vi.waitFor(() => expect(gw.pushes().at(-1)?.body?.markdown?.content).toContain('原始指令'), poll);
+    const confirmations = gw.pushes().filter(f => f.body?.markdown?.content.includes('已绑定项目组「登录项目」'));
+    expect(confirmations).toHaveLength(1);
+    expect(confirmations[0].body!.markdown!.content).toContain('@架构师');
+    expect(gw.frames.filter(f => f.headers.req_id === clickId)).toHaveLength(1);
     const history = await gw.command('/历史 1', dm);
     expect(history).toContain('最近 1 条');
     expect(history).not.toContain('原始指令');
-    expect((await gw.reply(sendEvent({ eventtype: 'template_card_event', event_key: 'ac:list' }))).body?.stream?.content).toContain('2. 发布项目');
+
+    // A click without task_id cannot update a card; the list still arrives as a push.
+    const listId = sendEvent({ eventtype: 'template_card_event', event_key: 'ac:list' });
+    await vi.waitFor(() => expect(gw.pushes().at(-1)?.body?.markdown?.content).toContain('2. 发布项目'), poll);
+    expect(gw.frames.filter(f => f.headers.req_id === listId)).toHaveLength(0);
+    // A rejected update (for example an unknown task_id) is reported; the confirmation is still pushed.
+    gw.hooks.onFrame = (ws, f) => gw.ack(ws, f, f.cmd === 'aibot_respond_update_msg' ? 42016 : 0, '更新的task_id不存在');
+    const stale = sendEvent({ eventtype: 'template_card_event', template_card_event: { event_key: 'ac:bind:g2', task_id: 'ac_cat_old' } });
+    expect((await gw.frame(stale, 'aibot_respond_update_msg')).body?.template_card?.task_id).toBe('ac_cat_old');
+    await vi.waitFor(() => expect(bridge.getStatus().lastError).toBe('更新卡片失败：更新的task_id不存在'), poll);
+    await vi.waitFor(() => expect(gw.pushes().some(f => f.body?.markdown?.content.includes('已绑定项目组「发布项目」'))).toBe(true), poll);
+    // The welcome already lists the groups, so a rejected card push after it gets no Markdown copy.
+    gw.hooks.onFrame = (ws, f) => gw.ack(ws, f, f.body?.template_card ? 400 : 0);
+    const sent = gw.pushes().length;
+    const again = sendEvent({ eventtype: 'enter_chat' });
+    expect((await gw.frame(again, 'aibot_respond_welcome_msg')).body?.text?.content).toContain('★已绑定');
+    await vi.waitFor(() => expect(gw.pushes()).toHaveLength(sent + 1), poll);
+    expect(await bridge.testPush('li', 'barrier')).toEqual({ ok: true });
+    expect(gw.pushes().slice(sent).map(f => f.body?.msgtype ?? '')).toEqual(['template_card', 'markdown']);
+    expect(gw.pushes().at(-1)?.body?.markdown?.content).toBe('barrier');
+    gw.hooks.onFrame = (ws, f) => gw.ack(ws, f);
+
     const before = gw.pushes().length;
     expect(await gw.command('/bind 登录 --no-history', dm)).toContain('登录项目');
     expect(await gw.command('/bind 项目', dm)).toContain('请使用 /bind');
@@ -690,7 +734,8 @@ describe('WeCom interactive catalog and history', () => {
     expect((await service.wbSyncWeComGroups()).error).toContain('会话');
     await service.createGroup({ ...group('g1').config, cwd: tempDir() });
     const req = gw.send('', { eventtype: 'enter_chat', chattype: 'single', chatid: undefined }, 'aibot_event_callback');
-    await vi.waitFor(() => expect(gw.frames.find(f => f.headers.req_id === req && f.body?.stream)?.body?.stream?.content).toContain('登录项目'), poll);
+    expect((await gw.frame(req, 'aibot_respond_welcome_msg')).body?.text?.content).toContain('登录项目');
+    await vi.waitFor(() => expect(gw.pushes().some(f => f.body?.msgtype === 'template_card')).toBe(true), poll);
     expect(await service.wbSyncWeComGroups()).toMatchObject({ ok: true, items: [{ action: 'catalog' }] });
     expect(gw.pushes().slice(-2).map(f => f.body?.msgtype)).toEqual(['template_card', 'markdown']);
     expect(gw.pushes().at(-1)?.body?.markdown?.content).toContain('登录项目');
@@ -704,5 +749,158 @@ describe('WeCom interactive catalog and history', () => {
     expect(replay).toMatchObject({ count: 30, lastSeq: 34 });
     expect(replay.chunks.length).toBeGreaterThan(1);
     expect(replay.chunks.join('')).not.toContain('消息4!');
+  });
+});
+
+describe('WeCom protocol limits', () => {
+  it('reserves per-chat slots within 30 per minute and 1000 per hour, honours deadlines and back-off', () => {
+    let now = 0;
+    const limiter = new ChatRateLimiter(undefined, () => now);
+    const times = Array.from({ length: 1001 }, () => limiter.reserve('a')!);
+    expect(times.slice(0, 30)).toEqual(Array(30).fill(0));
+    expect(times[30]).toBe(60_000);
+    expect(times[999]).toBe(33 * 60_000);
+    expect(times[1000]).toBe(3_600_000);
+    expect(limiter.reserve('b')).toBe(0);
+    // A passive reply with a 5-second window gets no slot (and takes none) when the chat is full.
+    expect(limiter.reserve('a', 4_500)).toBeUndefined();
+    expect(limiter.reserve('a')).toBe(3_600_000);
+    limiter.block('b', 5_000);
+    expect(limiter.reserve('b')).toBe(5_000);
+    now = 10_000;
+    expect(limiter.reserve('b')).toBe(10_000);
+  });
+
+  it('keeps the plain-text welcome within 2048 bytes and points to the full list', () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({ ...group('g1').summary, id: `g${i}`, name: `很长的项目组名称第${i}号` }));
+    const text = buildWelcomeText(many, 'g0', new Set(['g1']));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048);
+    expect(text).toContain('1. 很长的项目组名称第0号 · 🟢空闲 · 1人 ★已绑定');
+    expect(text).toContain('🔗已建企微群');
+    expect(text).toMatch(/……共 120 个项目组，发送 \/groups 查看全部（还有 \d+ 个）/);
+    expect(text).not.toContain('**');
+    expect(text.endsWith('/help 查看全部指令。')).toBe(true);
+    expect(buildWelcomeText([])).toContain('暂无项目组');
+  });
+
+  it('stops reconnecting after disconnected_event and reconnects only when started by hand', async () => {
+    const { gw, bridge, host, listeners } = await connected();
+    // Sent to the old connection when the same bot connects elsewhere; it carries no chat or sender.
+    gw.sockets[0].send(JSON.stringify({ cmd: 'aibot_event_callback', headers: { req_id: 'kick' },
+      body: { msgid: 'k', create_time: 1, aibot_id: 'bot', msgtype: 'event', event: { eventtype: 'disconnected_event' } } }));
+    await vi.waitFor(() => expect(bridge.getStatus()).toMatchObject({ running: false, connected: false, authenticated: false,
+      displacedAt: expect.any(Number), lastError: expect.stringContaining('顶替') }), poll);
+    expect(host.onStatusChange).toHaveBeenLastCalledWith(expect.objectContaining({ displacedAt: expect.any(Number) }));
+    expect(listeners.size).toBe(0);
+    // Reconnect delays are 25–50ms here; give them several rounds.
+    await new Promise(r => setTimeout(r, 200));
+    expect(gw.sockets).toHaveLength(1);
+    expect(gw.frames.filter(f => f.cmd === 'aibot_subscribe')).toHaveLength(1);
+    expect(bridge.getStatus().stats.reconnectCount).toBe(0);
+    expect(bridge.start()).toMatchObject({ running: true, displacedAt: undefined, lastError: undefined });
+    await vi.waitFor(() => expect(bridge.getStatus().authenticated).toBe(true), poll);
+    expect(gw.sockets).toHaveLength(2);
+    // An ordinary drop still reconnects on its own.
+    gw.sockets[1].terminate();
+    await vi.waitFor(() => expect(bridge.getStatus()).toMatchObject({ authenticated: true, stats: { reconnectCount: 1 } }), poll);
+  });
+
+  it('splits REST fallback messages at 2048 bytes, both when offline and when a long-connection chunk is rejected', async () => {
+    const sent: string[] = [];
+    const app = new WeComAppApiClient({ transport: async req => {
+      if (req.url.includes('/gettoken?')) return json({ errcode: 0, access_token: 't' });
+      if (req.url.includes('/send?')) sent.push((req.body as { markdown: { content: string } }).markdown.content);
+      return json({ errcode: 0 });
+    } });
+    const gw = await gateway();
+    const { bridge, events } = fixture(undefined, {}, app);
+    bridge.saveConfig({ appSync: appConfig });
+    expect((await bridge.syncGroups({ groupId: 'g1', replayHistory: false })).ok).toBe(true);
+    const long = '汉字，' + '中文内容'.repeat(1200);
+    const text = formatGroupEvent(turn('arch', long), '登录项目', { arch: '架构师' },
+      { pushMode: 'summary', pushTurns: true, pushAsks: true, pushTaskStatus: true })!;
+    const offline = chunkMarkdownForWeCom(text, 2048, 2048);
+    expect(offline.length).toBeGreaterThan(5);
+    events('g1', turn('arch', long));
+    await vi.waitFor(() => expect(sent).toEqual(offline), poll);
+    expect(sent.every(part => Buffer.byteLength(part) <= 2048)).toBe(true);
+
+    sent.length = 0;
+    gw.hooks.onFrame = (ws, frame) => gw.ack(ws, frame, frame.cmd === 'aibot_send_msg' ? 7 : 0, '不支持此群');
+    bridge.saveConfig({ enabled: true, botId: 'bot', secret: 's', wsUrl: gw.url });
+    await vi.waitFor(() => expect(bridge.getStatus().authenticated).toBe(true), poll);
+    events('g1', turn('arch', long));
+    const viaWs = chunkMarkdownForWeCom(text);
+    await vi.waitFor(() => expect(gw.pushes().map(f => f.body?.markdown?.content)).toEqual(viaWs), poll);
+    expect(viaWs.some(chunk => Buffer.byteLength(chunk) > 2048)).toBe(true);
+    await vi.waitFor(() => expect(sent).toEqual(viaWs.flatMap(chunk => chunkMarkdownForWeCom(chunk, 2048, 2048))), poll);
+    expect(sent.every(part => Buffer.byteLength(part) <= 2048)).toBe(true);
+    // A rate limit on the long connection is shown, but does not delay the app channel (back-off here is 60s).
+    sent.length = 0;
+    gw.hooks.onFrame = (ws, frame) => gw.ack(ws, frame, frame.cmd === 'aibot_send_msg' ? 846607 : 0, '发送消息命中限制');
+    events('g1', turn('arch', '限流转备用'));
+    await vi.waitFor(() => expect(sent).toEqual([expect.stringContaining('限流转备用')]), poll);
+    expect(bridge.getStatus().throttle).toMatchObject({ queued: 0, lastHitError: '发送消息命中限制（错误码 846607）' });
+  });
+
+  it('queues sends beyond the per-chat limit instead of dropping them, counts passive replies and keeps other chats moving', async () => {
+    const window = 400;
+    const { gw, bridge, events, host } = await connected({}, { chatLimits: [{ windowMs: window, max: 3 }] });
+    await gw.command('/bind 2', { chatid: 'other' });
+    await gw.command('/bind 1');
+    const times: number[] = [];
+    gw.hooks.onFrame = (ws, frame) => {
+      if (frame.cmd === 'aibot_respond_msg' || frame.body?.chatid === 'room') times.push(Date.now());
+      if (frame.cmd !== 'aibot_respond_msg') gw.ack(ws, frame);
+    };
+    const words = ['一', '二', '三', '四', '五'];
+    events('g1', ...words.map(w => turn('arch', w)));
+    // The /bind reply already used one of the three slots in this window.
+    await vi.waitFor(() => expect(gw.pushes().filter(f => f.body?.chatid === 'room')).toHaveLength(2), poll);
+    await vi.waitFor(() => expect(bridge.getStatus().throttle).toMatchObject({ queued: 3, nextAt: expect.any(Number) }), poll);
+    expect(host.onStatusChange).toHaveBeenCalledWith(expect.objectContaining({ throttle: expect.objectContaining({ queued: 3 }) }));
+    // Another chat is not held up by this one.
+    events('g2', turn('arch', '并行'));
+    await vi.waitFor(() => expect(gw.pushes().some(f => f.body?.chatid === 'other' && f.body.markdown?.content.endsWith('并行'))).toBe(true), poll);
+    expect(gw.pushes().filter(f => f.body?.chatid === 'room')).toHaveLength(2);
+    // A passive reply waits for a slot too, but is not dropped.
+    const reply = gw.send('/h');
+    await vi.waitFor(() => expect(gw.pushes().filter(f => f.body?.chatid === 'room')).toHaveLength(5), { ...poll, timeout: 4 * window + 1000 });
+    expect((await gw.reply(reply)).body?.stream?.content).toContain('/help');
+    expect(gw.pushes().filter(f => f.body?.chatid === 'room').map(f => f.body!.markdown!.content.slice(-1))).toEqual(words);
+    expect(times).toHaveLength(6);
+    // No more than three sends in any window (allowing a little network jitter).
+    for (let i = 0; i + 3 < times.length; i++) expect(times[i + 3] - times[i]).toBeGreaterThanOrEqual(window - 25);
+    expect(bridge.getStatus().throttle).toMatchObject({ queued: 0, nextAt: undefined, lastHitAt: undefined });
+  });
+
+  it('backs off and retries on frequency error codes, shows the last hit, and gives up after the retry limit', async () => {
+    const { gw, bridge } = await connected({}, { rateBackoffMs: 80 });
+    await gw.command('/help');
+    let rejections = 2;
+    const times: number[] = [];
+    gw.hooks.onFrame = (ws, frame) => {
+      if (frame.cmd === 'aibot_send_msg') {
+        times.push(Date.now());
+        if (rejections-- > 0) return gw.ack(ws, frame, 846607, '发送消息命中限制');
+      }
+      if (frame.cmd !== 'aibot_respond_msg') gw.ack(ws, frame);
+    };
+    expect(await bridge.testPush('room', '限流后重试')).toEqual({ ok: true });
+    expect(times).toHaveLength(3);
+    expect(times[1] - times[0]).toBeGreaterThanOrEqual(70);
+    expect(times[2] - times[1]).toBeGreaterThanOrEqual(150);
+    expect(gw.pushes().map(f => f.body?.markdown?.content)).toEqual(Array(3).fill('限流后重试'));
+    expect(bridge.getStatus().throttle).toMatchObject({ queued: 0, lastHitAt: expect.any(Number), lastHitError: '发送消息命中限制（错误码 846607）' });
+    // Other error codes are not retried.
+    gw.hooks.onFrame = (ws, frame) => { if (frame.cmd === 'aibot_send_msg') times.push(Date.now()); gw.ack(ws, frame, frame.cmd === 'aibot_send_msg' ? 3 : 0, '发送失败'); };
+    expect(await bridge.testPush('room', '普通错误')).toEqual({ ok: false, error: '发送失败' });
+    expect(times).toHaveLength(4);
+    rejections = Infinity;
+    gw.hooks.onFrame = (ws, frame) => { if (frame.cmd === 'aibot_send_msg') times.push(Date.now()); gw.ack(ws, frame, frame.cmd === 'aibot_send_msg' ? 45009 : 0, 'api freq out of limit'); };
+    expect(await bridge.testPush('room', '一直限流')).toEqual({ ok: false, error: 'api freq out of limit' });
+    // One attempt plus three retries.
+    expect(times).toHaveLength(8);
+    expect(bridge.getStatus().throttle.lastHitError).toBe('api freq out of limit（错误码 45009）');
   });
 });

@@ -514,6 +514,18 @@ export interface WeComBotStatus {
   connectedAt?: number;
   lastInboundAt?: number;
   lastOutboundAt?: number;
+  /** 收到 disconnected_event 的时间：同一个机器人在别处建立了新长连接，本机已被顶替，不再自动重连 */
+  displacedAt?: number;
+  /** 频率限制（每个会话每分钟 30 条、每小时 1000 条）：排队等待的消息，以及最近一次被企业微信限流 */
+  throttle: {
+    /** 因频率限制正在排队、等待发送时间的消息条数 */
+    queued: number;
+    /** 排队中下一条消息的预计发送时间 */
+    nextAt?: number;
+    /** 最近一次收到频率类错误码的时间 */
+    lastHitAt?: number;
+    lastHitError?: string;
+  };
   stats: {
     inboundCount: number;
     outboundCount: number;

@@ -5,8 +5,11 @@ import { isIPv4 } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { WeComAppSyncConfig } from '../../shared/workbench';
+import { WeComApiError } from './protocol';
 
 export const DEFAULT_WECOM_API_BASE = 'https://qyapi.weixin.qq.com';
+/** appchat/send：markdown.content 最长 2048 个字节（UTF-8），见 https://developer.work.weixin.qq.com/document/path/90248 */
+export const APPCHAT_MARKDOWN_MAX_BYTES = 2048;
 export function deterministicWeComChatId(groupId: string): string {
   return 'ac' + createHash('sha256').update(groupId).digest('hex').slice(0, 24);
 }
@@ -90,8 +93,8 @@ const defaultTransport: Transport = async ({ url, method, body, viaCageSsh, time
 
 function check(result: ApiResult) {
   if (!result.errcode) return;
-  if (result.errcode === 60020) throw new Error('企业微信拒绝了当前出口 IP（错误码 60020）：请将出口 IP 加入自建应用「企业可信 IP」，或开启「通过 Claude Cage VPS 固定 IP 转发」。');
-  throw new Error(`企业微信 API 错误 ${result.errcode}：${result.errmsg ?? '请求失败'}`);
+  if (result.errcode === 60020) throw new WeComApiError('企业微信拒绝了当前出口 IP（错误码 60020）：请将出口 IP 加入自建应用「企业可信 IP」，或开启「通过 Claude Cage VPS 固定 IP 转发」。', 60020);
+  throw new WeComApiError(`企业微信 API 错误 ${result.errcode}：${result.errmsg ?? '请求失败'}`, result.errcode);
 }
 
 export class WeComAppApiClient {

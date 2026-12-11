@@ -63,6 +63,7 @@ export function parseCallback(frame: WeComFrame) {
     }
     case 'image': text = '[收到图片]'; break;
     case 'file': text = '[收到文件]'; break;
+    case 'video': text = '[收到视频]'; break;
   }
   const quote = content(object(body.quote).text);
   const event = object(body.event);
@@ -81,6 +82,26 @@ export function parseCallback(frame: WeComFrame) {
 
 export type Callback = NonNullable<ReturnType<typeof parseCallback>>;
 
+/** eventtype of an aibot_event_callback frame, read without requiring a chat or sender (disconnected_event has neither). */
+export function eventTypeOf(frame: WeComFrame): string | undefined {
+  const body = frame.body ?? {};
+  const type = object(body.event).eventtype ?? body.eventtype;
+  return typeof type === 'string' ? type : undefined;
+}
+
+/** An error code returned by WeCom, either as a long-connection ack or from a REST call. */
+export class WeComApiError extends Error {
+  constructor(message: string, readonly code: number) { super(message); }
+}
+
+// 全局错误码 https://developer.work.weixin.qq.com/document/path/90313 :
+// 45009 接口调用超过限制, 45033 接口并发调用超过限制, 846607 智能机器人发送消息频率超限,
+// 810002 消息发送限制（回复时间或条数）, 701134 操作过于频繁。
+const RATE_LIMIT_CODES = new Set([45009, 45033, 846607, 810002, 701134]);
+export function isRateLimitError(error: unknown): error is WeComApiError {
+  return error instanceof WeComApiError && RATE_LIMIT_CODES.has(error.code);
+}
+
 function request(cmd: string, body?: Dict): WeComFrame {
   return { cmd, headers: { req_id: randomUUID() }, ...(body ? { body } : {}) };
 }
@@ -95,8 +116,15 @@ export const replyFrame = (reqId: string, text: string): WeComFrame => ({
   body: { msgtype: 'stream', stream: { id: randomUUID(), finish: true, content: text } },
 });
 
-export const replyCardFrame = (reqId: string, card: WeComTemplateCard): WeComFrame => ({
-  cmd: 'aibot_respond_msg', headers: { req_id: reqId }, body: { msgtype: 'template_card', template_card: card },
+// Welcome text for enter_chat. It must reuse the event's req_id and be sent within 5 seconds.
+// The official example only shows msgtype text, so the catalog card is pushed separately with aibot_send_msg.
+export const welcomeFrame = (reqId: string, text: string): WeComFrame => ({
+  cmd: 'aibot_respond_welcome_msg', headers: { req_id: reqId }, body: { msgtype: 'text', text: { content: text } },
+});
+// Replaces the clicked card. Only valid for template_card_event, within 5 seconds, with the clicked card's task_id.
+// Without userids WeCom replaces the card for everyone in the conversation, which matches a per-chat binding.
+export const updateCardFrame = (reqId: string, card: WeComTemplateCard): WeComFrame => ({
+  cmd: 'aibot_respond_update_msg', headers: { req_id: reqId }, body: { response_type: 'update_template_card', template_card: card },
 });
 export const pushCardFrame = (chatId: string, type: ChatType, card: WeComTemplateCard): WeComFrame => request('aibot_send_msg', {
   chatid: chatId, chat_type: type === 'group' ? 2 : 1, msgtype: 'template_card', template_card: card,
