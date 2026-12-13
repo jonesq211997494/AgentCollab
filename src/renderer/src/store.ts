@@ -916,11 +916,14 @@ export async function addCageClaudeAgent(overrideScript?: string, overrideComman
   );
   if (existing) return existing;
   const cage = await call('wbGetCageStatus', undefined);
-  const script = (overrideScript ?? cage.acpScriptPath ?? '').trim();
+  if ((overrideScript && overrideScript !== cage.acpScriptPath) || (overrideCommand && overrideCommand !== cage.acpCommand)) {
+    throw new Error('Cage 路径已变化，请刷新后重新核对');
+  }
+  const script = (cage.acpScriptPath ?? '').trim();
   if (!script) {
     throw new Error('未自动找到 Claude Cage 的 cage-acp.mjs，请先启动一次 Claude Cage 或在「手动添加」中填写路径');
   }
-  const command = (overrideCommand ?? cage.acpCommand ?? 'node').trim() || 'node';
+  const command = cage.acpCommand || 'node';
   const added = await addAgent({
     source: 'manual',
     def: {
@@ -929,7 +932,7 @@ export async function addCageClaudeAgent(overrideScript?: string, overrideComman
       command,
       args: [script],
       env: { CAGE_PINNED_MEMBER: '1' },
-      description: '通过 Claude Cage 云端轨道 1 隔离环境接入 Claude Code（支持全局共享上下文、RO/RW 目录防封管控与单端互斥保护）',
+      description: '通过本机 Claude Cage 接入 Claude Code；项目授权请在 Cage 核对',
       login: '在 Claude Cage 左侧「Claude 账号」中一键登录与切换多账号',
     },
   });

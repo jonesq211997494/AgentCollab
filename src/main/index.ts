@@ -12,6 +12,7 @@ import { AppService } from '../core/service';
 import { API_METHODS, type CollabApi, type PushMessage } from '../shared/types';
 import { MonitorHost } from './monitor-host';
 import { resourceRoot } from './paths';
+import { mainRendererUrl, recoveryHandler } from './recovery';
 import { Updater } from './updater';
 import { electronSecretBox } from './secret-box';
 
@@ -44,6 +45,7 @@ setAgentQuotaSink((readings) => {
       .catch(() => undefined);
   }
 });
+const rendererUrl = mainRendererUrl(join(__dirname, '../renderer/index.html'), app.isPackaged, process.env.ELECTRON_RENDERER_URL);
 let mainWindow: BrowserWindow | null = null;
 let quitting = false;
 
@@ -225,8 +227,7 @@ function createWindow(monitorSection = false, open?: OpenTarget): void {
   });
 
   const hash = monitorSection ? 'monitor' : open === 'ceo' ? 'ceo' : open ? `group=${encodeURIComponent(open.groupId)}` : undefined;
-  if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(`${process.env.ELECTRON_RENDERER_URL}${hash ? `#${hash}` : ''}`);
-  else void win.loadFile(join(__dirname, '../renderer/index.html'), { hash });
+  void win.loadURL(rendererUrl + (hash ? '#' + hash : ''));
 }
 
 function buildMenu(): void {
@@ -274,6 +275,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function registerIpc(): void {
+  ipcMain.handle('collab:recovery', recoveryHandler(() => mainWindow, rendererUrl, (id, command) => service.recovery(id, command)));
   ipcMain.handle('collab:call', async (_e, method: string, args: unknown) => {
     if (!API_METHODS.includes(method as keyof CollabApi)) throw new Error(`未知的方法：${method}`);
     const fn = service[method as keyof CollabApi] as (...a: unknown[]) => Promise<unknown>;

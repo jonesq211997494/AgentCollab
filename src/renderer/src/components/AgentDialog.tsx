@@ -1,3 +1,4 @@
+import { CageObservations } from './CageObservations';
 // 「添加 agent」对话框：本机（原生适配的三家 + 本机已经装好的 ACP agent，没装的可以一键安装）、ACP 目录、手动填写。
 // 修改已添加的 ACP / 命令行 agent 也用这里的表单。
 import { CircleAlert, Download, ExternalLink, RefreshCw, Search, Shield } from 'lucide-react';
@@ -81,32 +82,6 @@ export function InstallLog({ state }: { state: InstallState }) {
 
 // ---------------- 本机 ----------------
 
-function cageQuotaTone(pct: number): 'ok' | 'warn' | 'bad' {
-  if (pct >= 90) return 'bad';
-  if (pct >= 75) return 'warn';
-  return 'ok';
-}
-
-function cageResetTooltip(label: string, pct: number, resetsAt?: string): string {
-  const base = `${label} 额度已用 ${Math.round(pct)}%`;
-  if (!resetsAt) return base;
-  const d = new Date(resetsAt);
-  const fmt = Number.isNaN(d.getTime())
-    ? resetsAt
-    : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-  return `${base} · 重置：${fmt}`;
-}
-
-function cageSeatPill(seat?: CageNodeStatus['seat']): { label: string; cls: 'ok' | 'warn' | 'cx-standard' } | undefined {
-  if (!seat) return undefined;
-  if (!seat.anyBusy) return { label: '席位空闲', cls: 'ok' };
-  if (seat.collabBusy) return { label: '协同运行中', cls: 'cx-standard' };
-  if (seat.ptyClaudeBusy) return { label: '终端占用', cls: 'warn' };
-  if (seat.desktopRunning) return { label: '桌面版占用', cls: 'warn' };
-  if (seat.localVmActive) return { label: '本地 VM 占用', cls: 'warn' };
-  return { label: seat.holder ? `${seat.holder}占用` : '席位占用', cls: 'warn' };
-}
-
 function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrowse: () => void }) {
   const natives = useStore((s) => s.natives);
   const nativesLoading = useStore((s) => s.nativesLoading);
@@ -121,13 +96,7 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
   useEffect(() => {
     void scanNatives(false);
     void loadRegistry(false);
-    void wbGetCageStatus(undefined, false)
-      .then((c) => {
-        setCage(c);
-        return wbGetCageStatus(undefined, true);
-      })
-      .then(setCage)
-      .catch(() => undefined);
+    void wbGetCageStatus().then(setCage).catch(() => undefined);
   }, []);
 
   const cageAdded = Boolean(
@@ -137,7 +106,7 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
   const addCage = () =>
     run('cage-claude', async () => {
       const def = await addCageClaudeAgent(cage?.acpScriptPath, cage?.acpCommand);
-      toast(`已一键添加 ${def.name}`, 'success', { detail: '正在检测 Cage ACP 握手连接…' });
+      toast(`已一键添加 ${def.name}`, 'success', { detail: '仅核对本地路径，不启动服务。' });
       void wbGetCageStatus().then(setCage).catch(() => undefined);
     });
   const openCageAccounts = async () => {
@@ -148,8 +117,6 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
       toast(`打开 Claude Cage 失败：${cleanError(e)}`, 'error');
     }
   };
-  const cageSeat = cageSeatPill(cage?.seat);
-  const cageNeedsAuthOrQuota = cage?.loggedIn === false || (cage?.quota?.fiveHourPercent ?? 0) >= 80;
 
   const addable = (natives ?? []).filter((n) => n.status.installed && !n.added).map((n) => n.id);
   const localAcp = (registry?.agents ?? []).filter((a) => a.local && !a.builtin);
@@ -282,8 +249,8 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
       <p className="muted small">一键安装运行上面那条 npm 命令（需要 Node.js），装好后自动添加。之后在卡片上点「登录与 API」登录一次，或者填 API Key。</p>
 
       <div className="section-head">
-        <h3>云端隔离防封（Claude Cage）</h3>
-        <span className="muted small">通过本机 Claude Cage 接入东京 VPS 轨道 1 里的 Claude Code，本机零代理、零凭据</span>
+        <h3>隔离环境（Claude Cage）</h3>
+        <span className="muted small">通过本机 Claude Cage 接入 Claude Code</span>
       </div>
       <div className="registry-list">
         <div className="registry-item" data-cage-card="true">
@@ -292,53 +259,12 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
             <div className="registry-name">
               Cage-Claude
               <span className="chip on">ACP</span>
-              <span className="chip">云端防封</span>
-              {cage?.loggedIn === true && (
-                <span className="chip on">
-                  已登录{cage.subscriptionType ? ` · ${cage.subscriptionType.toUpperCase()}` : ''}
-                </span>
-              )}
-              {cage?.loggedIn === false && <span className="chip warn">未登录</span>}
-              {cage?.connected && <span className="chip on">后台挂载在线</span>}
-              {cage?.quota?.supported && cage.quota.fiveHourPercent !== undefined && (
-                <span
-                  className={`chip ${cageQuotaTone(cage.quota.fiveHourPercent)}`}
-                  title={cageResetTooltip('5 小时', cage.quota.fiveHourPercent, cage.quota.fiveHourResetsAt)}
-                >
-                  5h {Math.round(cage.quota.fiveHourPercent)}%
-                </span>
-              )}
-              {cage?.quota?.supported && cage.quota.sevenDayPercent !== undefined && (
-                <span
-                  className={`chip ${cageQuotaTone(cage.quota.sevenDayPercent)}`}
-                  title={cageResetTooltip('7 天', cage.quota.sevenDayPercent, cage.quota.sevenDayResetsAt)}
-                >
-                  7d {Math.round(cage.quota.sevenDayPercent)}%
-                </span>
-              )}
-              {cageSeat && (
-                <span className={`chip ${cageSeat.cls}`} title={cage?.seat?.holder ? `当前席位：${cage.seat.holder}` : '云端单端互斥席位状态'}>
-                  {cageSeat.label}
-                </span>
-              )}
-              {cage?.localExecReady && (
-                <span className="chip ok" title="本机算力桥在线，已授权 RW + 本机算力的项目可调用本机 GPU/工具">
-                  本机 GPU 就绪
-                </span>
-              )}
+              <span className="chip">本机快照</span>
             </div>
+            {cage?.available && <CageObservations cage={cage} />}
             <div className="registry-desc small">
               {cage?.acpScriptPath ? (
-                <>
-                  <span className="state-text on">已自动检测到 Claude Cage</span>
-                  {cage.loggedIn === true && (
-                    <span className="muted">
-                      {` · ${cage.accountName || cage.accountId || '默认主号'}${cage.accountEmail ? ` (${cage.accountEmail})` : ''}`}
-                    </span>
-                  )}
-                  {cage.loggedIn === false && <span className="warn-text"> · 云端 Claude CLI 尚未登录（请在 Claude Cage「Claude 账号」中登录）</span>}
-                  {cage.loggedIn === undefined && <span className="muted"> · 添加后即可在已授权项目目录里直接 @Cage-Claude（支持多账号全局共享上下文）</span>}
-                </>
+                <span className="state-text on">已发现本地 Cage ACP，授权请在 Cage 中确认。</span>
               ) : (
                 <span className="muted">未自动检测到本地 cage-acp.mjs（请先启动一次 Claude Cage，或在「手动添加」中填写路径）</span>
               )}
@@ -347,18 +273,13 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
               <div className="registry-meta small">
                 <button
                   type="button"
-                  className={cageNeedsAuthOrQuota ? 'btn xs primary' : 'link small'}
+                  className="link small"
                   onClick={() => void openCageAccounts()}
                   title="在 Claude Cage 中查看实时配额、登录或切换副号"
                 >
                   打开 Cage 账号/额度 <ExternalLink size={11} />
                 </button>
               </div>
-            )}
-            {cage?.acpScriptPath && (
-              <code className="registry-hint">
-                {joinArgs([cage.acpCommand || 'node', cage.acpScriptPath])}
-              </code>
             )}
             {errors['cage-claude'] && <div className="danger small pre">{errors['cage-claude']}</div>}
           </div>
@@ -646,7 +567,7 @@ function AgentForm({ def, onDone, setBusy }: { def?: CustomAgentDef; onDone: () 
   const fromRegistry = Boolean(def?.registry);
 
   useEffect(() => {
-    if (!def) void wbGetCageStatus().then(setCage).catch(() => undefined);
+    if (!def || def.kind === 'acp') void wbGetCageStatus().then(setCage).catch(() => undefined);
   }, [def]);
 
   const fillCagePreset = () => {
@@ -656,7 +577,7 @@ function AgentForm({ def, onDone, setBusy }: { def?: CustomAgentDef; onDone: () 
       name: 'Cage-Claude',
       commandLine: joinArgs([cage.acpCommand || 'node', cage.acpScriptPath]),
       env: 'CAGE_PINNED_MEMBER=1',
-      description: '通过 Claude Cage 云端轨道 1 隔离环境接入 Claude Code（支持全局共享上下文、RO/RW 目录防封管控）',
+      description: '通过 Claude Cage 云端轨道 1 隔离环境接入 Claude Code（支持全局共享上下文、目录权限控制）',
       login: '在 Claude Cage 左侧「Claude 账号」中一键登录与切换多账号',
     });
     toast('已自动填入 Cage-Claude 配置，点下方「添加」即可保存', 'info');
@@ -701,6 +622,11 @@ function AgentForm({ def, onDone, setBusy }: { def?: CustomAgentDef; onDone: () 
       }}
     >
       <div className="field">
+        {def && cage?.addedAgentId === def.id && cage.acpEndpoint === 'changed' && cage.acpScriptPath && (
+          <div className="banner info">检测到 Cage 版本路径变化。请核对填入的命令，再手动保存。
+            <button type="button" className="btn sm" onClick={() => set({commandLine:joinArgs([cage.acpCommand!,cage.acpScriptPath!])})}>填入当前版本路径</button>
+          </div>
+        )}
         {!def && cage?.acpScriptPath && !cage.addedAgentId && (
           <div className="banner info" style={{ marginBottom: 10, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
             <span className="small">检测到本机 Claude Cage，可直接填入 ACP 配置，无需手动输入路径与环境变量。</span>

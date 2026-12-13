@@ -1,3 +1,4 @@
+import { CageObservations } from './CageObservations';
 // 项目组的页面：组里的记录（你的消息、负责人选的协同方式和安排、规划师的计划、成员干的活、监工的检查和验收、员工总结的经验、汇报员的汇报、结果），
 // 底部的输入框（可以 @ 成员、@汇报员，可以给这一个任务指定协同方式），右边是实时状态、任务计划、项目蓝图、汇报员的最新汇报和成员（可以拉人进组、移出）。
 import {
@@ -70,6 +71,7 @@ import type { AgentId, Employee, GroupConfig, GroupMember, GroupReporter, GroupS
 import { bridge, call, cleanError } from '../api';
 import { addToGroup, askConfirm, deleteGroup, loadGroupView, navigateGroup, openEmployee, openEmployeeDialog, openSettings, removeFromGroup, setSection, toast, useStore } from '../store';
 import type { Item, RunView, TextPart, ToolPart, TurnView } from '../timeline';
+import { GroupRecovery } from './GroupRecovery';
 import { Markdown } from './Markdown';
 import { LessonsRow } from './Memory';
 import { AcceptanceCard, BlueprintRow, BlueprintSide, PlanCard, PlanSide, SuperviseCard, oversightWho } from './Oversight';
@@ -100,32 +102,6 @@ const GROUP_STATUS: Record<GroupStatus, { label: string; cls: string }> = {
   running: { label: '干活中', cls: 'running' },
   waiting: { label: '等你回复', cls: 'waiting' },
 };
-
-function cageQuotaTone(pct: number): 'ok' | 'warn' | 'bad' {
-  if (pct >= 90) return 'bad';
-  if (pct >= 75) return 'warn';
-  return 'ok';
-}
-
-function cageResetTooltip(label: string, pct: number, resetsAt?: string): string {
-  const base = `${label} 额度已用 ${Math.round(pct)}%`;
-  if (!resetsAt) return base;
-  const d = new Date(resetsAt);
-  const fmt = Number.isNaN(d.getTime())
-    ? resetsAt
-    : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-  return `${base} · 重置：${fmt}`;
-}
-
-function cageSeatBadge(seat?: CageNodeStatus['seat']): { label: string; cls: 'ok' | 'warn' | 'cx-standard' } | undefined {
-  if (!seat) return undefined;
-  if (!seat.anyBusy) return { label: '席位空闲', cls: 'ok' };
-  if (seat.collabBusy) return { label: '协同运行中', cls: 'cx-standard' };
-  if (seat.ptyClaudeBusy) return { label: '终端占用', cls: 'warn' };
-  if (seat.desktopRunning) return { label: '桌面版占用', cls: 'warn' };
-  if (seat.localVmActive) return { label: '本地 VM 占用', cls: 'warn' };
-  return { label: seat.holder ? `${seat.holder}占用` : '席位占用', cls: 'warn' };
-}
 
 export function GroupStatusBadge({ status }: { status: GroupStatus }) {
   const m = GROUP_STATUS[status];
@@ -187,7 +163,6 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
   useEffect(() => {
     void wbGetGroupMeta(groupId).then(setWbMeta).catch(() => undefined);
     void wbGetBudgetStatus(groupId).then(setBudget).catch(() => undefined);
-    void wbGetCageStatus(config.cwd, false).then(setCage).catch(() => undefined);
   }, [groupId, config.cwd, view.totals.turns]);
 
   useEffect(() => {
@@ -208,21 +183,17 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
 
   useEffect(() => {
     if (!visible) return;
-    void wbGetCageStatus(config.cwd, true).then(setCage).catch(() => undefined);
-    const fastTimer = setInterval(() => {
-      if (!document.hidden) void wbGetCageStatus(config.cwd, false).then(setCage).catch(() => undefined);
-    }, 10000);
-    const liveTimer = setInterval(() => {
-      if (!document.hidden) void wbGetCageStatus(config.cwd, true).then(setCage).catch(() => undefined);
-    }, 60000);
+    let active = true;
     const onFocus = () => {
-      if (!document.hidden) void wbGetCageStatus(config.cwd, true).then(setCage).catch(() => undefined);
+      if (!document.hidden) void wbGetCageStatus(config.cwd).then(c => { if (active) setCage(c); }).catch(() => { if (active) setCage(undefined); });
     };
+    onFocus();
+    const fastTimer = setInterval(onFocus, 8000);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
       clearInterval(fastTimer);
-      clearInterval(liveTimer);
+      active = false;
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
@@ -354,30 +325,7 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
       toast(`打开 Claude Cage 失败：${cleanError(e)}`, 'error');
     }
   };
-  const refreshCage = () => void wbGetCageStatus(config.cwd, true, true).then(setCage).catch(() => undefined);
-  const cageSeat = cageSeatBadge(cage?.seat);
-  const cage5h = cage?.quota?.supported ? cage.quota.fiveHourPercent : undefined;
-  const cage7d = cage?.quota?.supported ? cage.quota.sevenDayPercent : undefined;
-  const cageHeadTone: 'ok' | 'warn' | 'bad' =
-    cage5h !== undefined && cage5h >= 90
-      ? 'bad'
-      : cage?.loggedIn === false ||
-          !cage?.enrolled ||
-          (cage5h !== undefined && cage5h >= 75) ||
-          Boolean(cage?.seat?.anyBusy && !cage?.seat?.collabBusy)
-        ? 'warn'
-        : cage?.loggedIn === true || cage?.connected
-          ? 'ok'
-          : 'warn';
-  const cageAccessLabel = !cage?.enrolled
-    ? '未授权'
-    : cage.mode === 'rw' && cage.localExecAllowed
-      ? 'RW · 本机算力'
-      : cage.mode === 'rw'
-        ? 'RW'
-        : cage.mode === 'ro'
-          ? 'RO'
-          : '';
+  const refreshCage = () => void wbGetCageStatus(config.cwd).then(setCage).catch(() => setCage(undefined));
 
   const wecomSynced = wecom?.appSync?.syncedGroups?.[groupId];
   const wecomBoundChats = useMemo(() => {
@@ -473,47 +421,7 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
           </span>
           <h1 title={config.name}>{config.name}</h1>
           <GroupStatusBadge status={summary.status} />
-          {cage?.available && (
-            <>
-              <button
-                className={`wb-head-pill ${cageHeadTone}`}
-                onClick={refreshCage}
-                title={`${cage.detail}${cage.inheritedFrom ? ` · 继承自 ${cage.inheritedFrom}` : ''}${cage.sharedHistory ? ' · 上下文全局共享' : ''}（点击立即实测最新状态）`}
-              >
-                <span className="wb-pill-dot" />
-                {cage.loggedIn === false
-                  ? 'Cage · 未登录'
-                  : `Cage${cageAccessLabel ? ` · ${cageAccessLabel}` : ''}${cage5h !== undefined ? ` · 5h ${Math.round(cage5h)}%` : ''}${cage7d !== undefined ? ` / 7d ${Math.round(cage7d)}%` : ''}${cageSeat && cage.seat?.anyBusy ? ` · ${cageSeat.label}` : ''}`}
-              </button>
-              {!cage.enrolled && (
-                <button
-                  className="wb-head-pill warn"
-                  onClick={() => void openCageView('collab', config.cwd)}
-                  title={`打开 Claude Cage 一键授权当前目录：${config.cwd}`}
-                >
-                  去 Cage 一键授权此目录 <ExternalLink size={11} />
-                </button>
-              )}
-              {(cage.loggedIn === false || (cage5h ?? 0) >= 85) && (
-                <button
-                  className={`wb-head-pill ${(cage5h ?? 0) >= 90 ? 'bad' : 'warn'}`}
-                  onClick={() => void openCageView('accounts')}
-                  title="打开 Claude Cage 登录或切换副号"
-                >
-                  去 Cage 登录 / 切副号 <ExternalLink size={11} />
-                </button>
-              )}
-              {cage.seat?.anyBusy && !cage.seat.collabBusy && (
-                <button
-                  className="wb-head-pill warn"
-                  onClick={() => void openCageView('collab', config.cwd)}
-                  title={cage.seat.holder ? `当前席位持有者：${cage.seat.holder}` : '席位被 Claude Cage 其他端占用，点击打开 Cage 查看'}
-                >
-                  席位被 Cage 占用 · 打开 Cage <ExternalLink size={11} />
-                </button>
-              )}
-            </>
-          )}
+          {cage?.available && <button className="wb-head-pill" onClick={refreshCage} title="重读本机快照，详见右侧项目组信息">Cage · 只读</button>}
           {wbMeta?.budget?.enabled && budget && (
             <button
               className={`wb-head-pill ${budget.state === 'exceeded' ? 'bad' : budget.state === 'warn' ? 'warn' : 'ok'}`}
@@ -634,6 +542,9 @@ function GroupContent({ view, summary, config }: { view: RunView; summary: Group
               </button>
             )}
           </div>
+          {summary.status === 'idle' && bridge?.platform === 'desktop' && bridge.recovery && (
+            <GroupRecovery key={groupId} groupId={groupId} />
+          )}
           <Composer
             groupId={groupId}
             config={config}
@@ -1609,7 +1520,7 @@ function GroupSide({
               <div className="side-title side-title-row">
                 <span>Claude Cage 节点</span>
                 <span className="row">
-                  <button className="link small" onClick={onRefreshCage} title="立即实测 Cage 最新状态">
+                  <button className="link small" onClick={onRefreshCage} title="重读本地快照，不会探测远端">
                     <RefreshCw size={11} /> 刷新
                   </button>
                   <button className="link small" onClick={() => onOpenCageView('collab', config.cwd)} title="打开 Claude Cage 协同控制台">
@@ -1617,88 +1528,11 @@ function GroupSide({
                   </button>
                 </span>
               </div>
-              <div className="wb-gov-chips">
-                {!cage.enrolled ? (
-                  <span className="chip warn">目录未授权</span>
-                ) : cage.mode === 'rw' && cage.localExecAllowed ? (
-                  <span className="chip ok" title={cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : '已授权可写 + 本机算力执行'}>
-                    RW · 本机算力
-                  </span>
-                ) : cage.mode === 'rw' ? (
-                  <span className="chip ok" title={cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : '已授权可写'}>
-                    RW 可写
-                  </span>
-                ) : (
-                  <span className="chip cx-standard" title={cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : '只读挂载'}>
-                    RO 只读
-                  </span>
-                )}
-                {cage.inheritedFrom && (
-                  <span className="chip" title={`继承祖先目录授权：${cage.inheritedFrom}`}>
-                    继承授权
-                  </span>
-                )}
-                {cage.localExecReady && (
-                  <span className="chip ok" title="本机 GPU / 算力代理桥在线">
-                    本机 GPU 就绪
-                  </span>
-                )}
-                {cage.quota?.supported && cage.quota.fiveHourPercent !== undefined && (
-                  <span
-                    className={`chip ${cageQuotaTone(cage.quota.fiveHourPercent)}`}
-                    title={cageResetTooltip('5 小时', cage.quota.fiveHourPercent, cage.quota.fiveHourResetsAt)}
-                  >
-                    5h {Math.round(cage.quota.fiveHourPercent)}%
-                  </span>
-                )}
-                {cage.quota?.supported && cage.quota.sevenDayPercent !== undefined && (
-                  <span
-                    className={`chip ${cageQuotaTone(cage.quota.sevenDayPercent)}`}
-                    title={cageResetTooltip('7 天', cage.quota.sevenDayPercent, cage.quota.sevenDayResetsAt)}
-                  >
-                    7d {Math.round(cage.quota.sevenDayPercent)}%
-                  </span>
-                )}
-                {(() => {
-                  const sb = cageSeatBadge(cage.seat);
-                  return sb ? (
-                    <span className={`chip ${sb.cls}`} title={cage.seat?.holder ? `当前席位：${cage.seat.holder}` : '云端单端互斥席位状态'}>
-                      {sb.label}
-                    </span>
-                  ) : null;
-                })()}
+              <CageObservations cage={cage} />
+              <div className="row" style={{marginTop:6}}>
+                <button className="link small" onClick={() => onOpenCageView('collab', config.cwd)}>在 Cage 核对项目</button>
+                <button className="link small" onClick={() => onOpenCageView('accounts')}>管理账号</button>
               </div>
-              {(!cage.enrolled ||
-                cage.loggedIn === false ||
-                (cage.quota?.fiveHourPercent ?? 0) >= 85 ||
-                (cage.seat?.anyBusy && !cage.seat.collabBusy)) && (
-                <div className="wb-gov-chips" style={{ marginTop: 6 }}>
-                  {!cage.enrolled && (
-                    <button className="btn xs primary" onClick={() => onOpenCageView('collab', config.cwd)}>
-                      <ExternalLink size={11} /> 去 Cage 一键授权此目录
-                    </button>
-                  )}
-                  {(cage.loggedIn === false || (cage.quota?.fiveHourPercent ?? 0) >= 85) && (
-                    <button className="btn xs primary" onClick={() => onOpenCageView('accounts')}>
-                      <ExternalLink size={11} /> 去 Cage 登录 / 切副号
-                    </button>
-                  )}
-                  {cage.seat?.anyBusy && !cage.seat.collabBusy && (
-                    <button className="btn xs" onClick={() => onOpenCageView('collab', config.cwd)}>
-                      <ExternalLink size={11} /> 席位被 Cage 占用 · 打开 Cage
-                    </button>
-                  )}
-                </div>
-              )}
-              {(cage.accountName || cage.inheritedFrom) && (
-                <div className="muted small" style={{ marginTop: 4 }}>
-                  {cage.loggedIn === true && (cage.accountName || cage.accountId)
-                    ? `${cage.accountName || cage.accountId}${cage.subscriptionType ? ` (${cage.subscriptionType.toUpperCase()})` : ''}`
-                    : ''}
-                  {cage.loggedIn === true && (cage.accountName || cage.accountId) && cage.inheritedFrom ? ' · ' : ''}
-                  {cage.inheritedFrom ? `继承自 ${cage.inheritedFrom}` : ''}
-                </div>
-              )}
             </div>
           )}
 

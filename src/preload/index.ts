@@ -26,4 +26,8 @@ const bridge: CollabBridge = {
   },
 };
 
+if (process.isMainFrame) {
+  bridge.recovery = (id, command) => ipcRenderer.invoke('collab:recovery', id, command);
+}
+
 contextBridge.exposeInMainWorld('collab', bridge);

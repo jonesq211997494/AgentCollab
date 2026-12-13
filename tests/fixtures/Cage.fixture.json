@@ -1,0 +1,29 @@
+{
+  "now": 1800000000000,
+  "cases": [
+    {"name":"fresh-display-only","files":{"collab-state.json":{"updatedAt":1800000000000,"readOnly":{
+      "schema":1,
+      "account":{"state":"logged-in","checkedAt":1799999999000,"expiresAt":1800000014000},
+      "seat":{"state":"idle","checkedAt":1799999999000,"expiresAt":1800000014000},
+      "authorization":{"state":"matched","projectCount":2,"checkedAt":1799999999000,"expiresAt":1800000014000},
+      "mount":{"mode":"vps","state":"mounted","checkedAt":1799999990000,"expiresAt":1800000065000},
+      "compute":{"state":"ready","runningCount":0,"checkedAt":1799999998000,"expiresAt":1800000013000}
+    }}}},
+    {"name":"busy-mismatch","files":{"collab-state.json":{"readOnly":{
+      "schema":1,
+      "account":{"state":"logged-out","checkedAt":1799999999000,"expiresAt":1800000014000},
+      "seat":{"state":"busy","checkedAt":1799999999000,"expiresAt":1800000014000},
+      "authorization":{"state":"mismatch","projectCount":1,"checkedAt":1799999999000,"expiresAt":1800000014000},
+      "mount":{"mode":"vps","state":"unknown","checkedAt":1799999999000,"expiresAt":1800000074000},
+      "compute":{"state":"busy","runningCount":1,"checkedAt":1799999999000,"expiresAt":1800000014000}
+    }}}},
+    {"name":"expired-and-future","files":{"collab-state.json":{"updatedAt":1800000000000,"localExecReady":true,"readOnly":{
+      "schema":1,
+      "account":{"state":"logged-in","checkedAt":1799999985000,"expiresAt":1800000000000},
+      "seat":{"state":"idle","checkedAt":1800000001000,"expiresAt":1800000016000},
+      "compute":{"state":"unknown","runningCount":null,"checkedAt":1799999998000,"expiresAt":1800000013000}
+    }}}},
+    {"name":"legacy-no-proof","files":{"account-status.json":{"ok":true,"loggedIn":true,"checkedAt":1799999000000},"collab-state.json":{"updatedAt":1800000000000,"localExecReady":true,"connected":true,"mountActive":false},"collab-projects.json":[],"live-mounts.json":[]}},
+    {"name":"unsupported","files":{"collab-state.json":{"readOnly":{"schema":99,"seat":{"state":"idle","checkedAt":1799999999000,"expiresAt":1800000014000}}}}}
+  ]
+}

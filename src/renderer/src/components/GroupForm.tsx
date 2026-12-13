@@ -57,6 +57,15 @@ export function GroupEmpty() {
   );
 }
 
+function isGitRoot(folder: FolderInfo | null): boolean {
+  if (!folder?.exists || !folder.isDir || !folder.isGit || !folder.root) return false;
+  const normalize = (path: string) => {
+    const p = path.replace(/\\/g, '/').replace(/\/+$/, '');
+    return /^(?:[a-z]:|\/\/)/i.test(p) ? p.toLowerCase() : p;
+  };
+  return normalize(folder.path) === normalize(folder.root);
+}
+
 export function GroupFormPage({ groupId }: { groupId?: string }) {
   return groupId ? <EditGroup groupId={groupId} /> : <NewGroup />;
 }
@@ -323,7 +332,10 @@ function GroupForm({
   const settings = useStore((s) => s.settings);
   const employees = useStore((s) => s.employees);
   const meta = useAgentMeta();
-  const mode = isLedStyle(c.style) ? undefined : MODE_MAP[c.style];
+  const desktop = bridge?.platform === 'desktop';
+  const { style } = c;
+  const led = isLedStyle(style);
+  const mode = led ? undefined : MODE_MAP[style];
   const [folder, setFolder] = useState<FolderInfo | null>(null);
   const [saving, setSaving] = useState(false);
   const [hiring, setHiring] = useState(false);
@@ -338,16 +350,21 @@ function GroupForm({
 
   useEffect(() => {
     const p = c.cwd.trim();
-    if (!p) {
-      setFolder(null);
-      return;
-    }
+    setFolder(null);
+    if (!p) return;
+    // 切换项目目录后，不要用上一个目录的 Git 检查结果开启断点。
+    let current = true;
     const t = setTimeout(() => {
-      call('inspectFolder', p)
-        .then(setFolder)
-        .catch(() => setFolder(null));
+      void call('inspectFolder', p)
+        .then((info) => {
+          if (current) setFolder(info);
+        })
+        .catch(() => undefined);
     }, 300);
-    return () => clearTimeout(t);
+    return () => {
+      current = false;
+      clearTimeout(t);
+    };
   }, [c.cwd]);
 
   const selectStyle = (style: GroupStyle) => {
@@ -356,6 +373,7 @@ function GroupForm({
     patch({
       style,
       members,
+      ...(desktop && !isLedStyle(style) ? { smartScheduling: undefined, checkpoint: undefined } : {}),
       coordinator: members.some((m) => m.id === c.coordinator) ? c.coordinator : undefined,
       options: Object.fromEntries(groupOptionDefs(style).map((o) => [o.key, c.options[o.key] ?? o.default])),
     });
@@ -393,10 +411,22 @@ function GroupForm({
 
   /** 成员用的 agent（跟着员工走） */
   const memberAgents: AgentId[] = useMemo(() => c.members.map((m) => (m.employeeId ? (byId.get(m.employeeId)?.agent ?? m.agent) : m.agent)), [c.members, byId]);
-  /** 组里用到的所有 agent：成员、汇报员、规划师、监工 */
+  const reviewers = employees.filter(
+    (e) => ['claude', 'codex', 'mock'].includes(e.agent) && !c.members.some((m) => m.employeeId === e.id),
+  );
+  const reviewer = reviewers.find((e) => e.id === c.reviewerId);
+  const canCheckpoint = isGitRoot(folder) && folder?.head !== null;
+
+  /** 组里用到的所有 agent：成员、汇报员、规划师、监工、独立审查员 */
   const usedAgents: AgentId[] = useMemo(
-    () => [...memberAgents, ...(c.reporter ? [c.reporter.agent] : []), ...(c.planner ? [c.planner.agent] : []), ...(c.supervisor ? [c.supervisor.agent] : [])],
-    [memberAgents, c.reporter, c.planner, c.supervisor],
+    () => [
+      ...memberAgents,
+      ...(c.reporter ? [c.reporter.agent] : []),
+      ...(c.planner ? [c.planner.agent] : []),
+      ...(c.supervisor ? [c.supervisor.agent] : []),
+      ...(reviewer ? [reviewer.agent] : []),
+    ],
+    [memberAgents, c.reporter, c.planner, c.supervisor, reviewer],
   );
 
   const choices: AgentId[] = useMemo(() => {
@@ -428,9 +458,17 @@ function GroupForm({
       }
       const s = agents?.find((a) => a.id === id);
       if (!s) continue;
-      if (!s.installed) out.push({ level: 'error', text: isNativeAgent(id) ? `${m.name} 未安装：可以在「设置 → Agent 管理」一键安装` : `${m.name} 现在用不了：${s.detail ?? '启动失败'}` });
+      const reserve = c.smartScheduling && c.style === 'auto' && ![memberAgents[c.members.findIndex(m => m.id === coordId)],
+        reviewer?.agent, c.reporter?.agent, c.planner?.agent, c.supervisor?.agent].includes(id);
+      if (!s.installed) out.push({ level: reserve ? 'warn' : 'error', text: isNativeAgent(id) ? `${m.name} 未安装：可以在「设置 → Agent 管理」一键安装` : `${m.name} 现在用不了：${s.detail ?? '启动失败'}` });
       else if (s.loggedIn === false)
         out.push({ level: 'warn', text: `${m.name} 尚未登录：先登录一次，或者填 API Key`, action: { label: '登录与 API', run: () => openAuthDialog(id) } });
+    }
+    if (desktop && c.reviewerId && !reviewer) {
+      out.push({ level: 'error', text: '独立审查员已入组、离职或不支持只读审查，请重新选择或取消审查。' });
+    }
+    if (desktop && led && c.checkpoint && !canCheckpoint) {
+      out.push({ level: 'error', text: '尚未确认项目是已有提交的 Git 根目录。请核对项目文件夹，或关闭分派断点。' });
     }
     const gone = c.members.filter((m) => m.employeeId && !byId.has(m.employeeId));
     if (gone.length) out.push({ level: 'error', text: `有 ${gone.length} 个成员对应的员工已经不在了（可能被解聘了），请把他们移出` });
@@ -450,7 +488,7 @@ function GroupForm({
     if (folder && folder.exists && folder.isDir && !folder.isGit && mode?.git === 'required')
       out.push({ level: 'warn', text: `「${mode.name}」需要 git 仓库，每个任务开始时会询问是否初始化。` });
     return out;
-  }, [c.members, usedAgents, agents, settings, meta, folder, mode, byId]);
+  }, [c, coordId, memberAgents, reviewer, desktop, led, canCheckpoint, usedAgents, agents, settings, meta, folder, mode, byId]);
 
   const noAgentAdded = addedAgentIds(settings, false).length === 0 && !settings?.showMockAgent;
   const canSave = !saving && !busy && c.name.trim() && c.cwd.trim() && c.members.length > 0 && !warnings.some((w) => w.level === 'error');
@@ -647,6 +685,27 @@ function GroupForm({
             <p className="muted small">设计参考：{mode ? mode.inspiredBy : c.style === 'smart' ? SMART_STYLE.inspiredBy : AUTO_STYLE.inspiredBy}</p>
             <p className="muted small">不管选哪种，发消息时都可以给这一个任务另外指定协同方式。</p>
           </div>
+          {desktop && led && (
+            <>
+              <div className="mode-group-label">自主协同选项（智能选择时，仅在选中自主协同时生效）</div>
+              <div className="options">
+                <div className="option">
+                  <Toggle checked={!!c.smartScheduling} onChange={(smartScheduling) => patch({ smartScheduling })}>
+                    智能调度
+                  </Toggle>
+                  <div className="hint muted">负责人分派工作时，在权限相同的成员中按专长和可用性调整人选。</div>
+                </div>
+                <div className="option">
+                  <Toggle checked={!!c.checkpoint} disabled={!canCheckpoint && !c.checkpoint} onChange={(checkpoint) => patch({ checkpoint })}>
+                    保存分派断点，手动恢复
+                  </Toggle>
+                  <div className="hint muted">
+                    仅为手动发起的任务保存当前分派批次，项目须是已有提交、无子模块的 Git 根目录。中断后可在本机手动恢复，只做待执行项，做完就停止。
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
         </section>
 
         <section className="card">
@@ -663,6 +722,24 @@ function GroupForm({
             onPlanner={(planner) => patch({ planner })}
             onSupervisor={(supervisor) => patch({ supervisor })}
           />
+          {desktop && (
+            <div className="option">
+              <label className="option-label" htmlFor="group-reviewer">独立审查员（可选）</label>
+              <select
+                id="group-reviewer"
+                className="input select"
+                value={c.reviewerId ?? ''}
+                onChange={(e) => patch({ reviewerId: e.target.value || undefined })}
+              >
+                <option value="">不安排独立审查</option>
+                {c.reviewerId && !reviewer && <option value={c.reviewerId} disabled>原审查员不可用，请重新选择</option>}
+                {reviewers.map((e) => (
+                  <option key={e.id} value={e.id}>{e.name} · {meta(e.agent).name}</option>
+                ))}
+              </select>
+              <div className="hint muted">审查员只读，不参与实现。仅可选组外的 Claude、Codex 或演示员工。请在监工或流程中配置可信的验证命令；缺少本次改动或有效验证记录时，结果为「待核对」。</div>
+            </div>
+          )}
         </section>
 
         <section className="card">

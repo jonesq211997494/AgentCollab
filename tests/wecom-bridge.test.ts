@@ -1,10 +1,6 @@
-import { once } from 'node:events';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
-import type { IncomingMessage } from 'node:http';
 import { join } from 'node:path';
-import { WebSocket, WebSocketServer } from 'ws';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WeComBridge } from '../src/core/wecom/bridge';
 import { deterministicWeComChatId, readCageSshConfig, WeComAppApiClient } from '../src/core/wecom/app-api';
 import { stripLeadingBotMention } from '../src/core/wecom/commands';
@@ -18,9 +14,45 @@ import type { GroupDetail, GroupEventBody, PushMessage } from '../src/shared/typ
 import type { CageNodeStatus, WeComBotConfigPatch, WeComBotStatus } from '../src/shared/workbench';
 import { createService, tempDir } from './helpers';
 
+interface Peer { send(data: string): void; terminate(): void }
+const gateways = vi.hoisted(() => new Map<string, (peer: Peer, data: string) => void>());
+vi.mock('ws', async () => {
+  const { EventEmitter } = await import('node:events');
+  class WebSocket extends EventEmitter {
+    static OPEN = 1;
+    readyState = 0;
+    readonly peer: Peer = { send: data => { if (this.readyState === 1) this.emit('message', data); }, terminate: () => this.terminate() };
+    constructor(private readonly url: string) {
+      super();
+      if (!gateways.has(url)) throw new Error('Unexpected WebSocket destination');
+      queueMicrotask(() => { if (!this.readyState) { this.readyState = 1; this.emit('open'); } });
+    }
+    send(data: string, callback: () => void) {
+      queueMicrotask(() => { if (this.readyState === 1) gateways.get(this.url)?.(this.peer, data); callback(); });
+    }
+    terminate() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      queueMicrotask(() => this.emit('close'));
+    }
+  }
+  return { WebSocket };
+});
+
 const cleanup: (() => void | Promise<void>)[] = [];
+beforeEach(() => {
+  const home = tempDir();
+  for (const key of ['LOCALAPPDATA', 'HOME', 'USERPROFILE']) vi.stubEnv(key, home);
+  vi.stubGlobal('fetch', async () => { throw new Error('Unexpected HTTP request'); });
+  cleanup.push(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+});
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 const poll = { interval: 5, timeout: 2000 };
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
 const stamp = (body: GroupEventBody, seq = 1) => ({ ...body, seq, ts: seq });
 const turn = (pid: string, text = '完成'): GroupEventBody => ({ type: 'turn.end', turnId: 't', pid, text, ok: true, durationMs: 1250 });
 const ask = (askId: string): GroupEventBody => ({ type: 'ask', askId, question: '继续部署？', options: [
@@ -104,31 +136,25 @@ describe('WeCom protocol and formatting', () => {
   });
 });
 
-// Real loopback gateway. Each received frame remains inspectable even if the client sent it before a test started waiting.
+// In-memory gateway. Acks and callbacks from one server turn arrive in the same read.
 interface Received extends WeComFrame {
   headers: { req_id: string };
   body?: { stream?: { id: string; finish: boolean; content: string }; markdown?: { content: string }; chatid?: string; chat_type?: number;
     msgtype?: string; template_card?: WeComTemplateCard; text?: { content: string }; response_type?: string; userids?: string[] };
 }
 async function gateway() {
-  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await once(server, 'listening');
-  cleanup.push(async () => {
-    for (const ws of server.clients) ws.terminate();
-    await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
-  });
+  const url = `ws://mock.test/${gateways.size}`;
+  cleanup.push(() => { gateways.delete(url); });
   const frames: Received[] = [];
-  const sockets: WebSocket[] = [];
-  const ack = (ws: WebSocket, frame: Received, code = 0, errmsg?: string) =>
+  const sockets: Peer[] = [];
+  const ack = (ws: Peer, frame: Received, code = 0, errmsg?: string) =>
     ws.send(JSON.stringify({ headers: frame.headers, errcode: code, errmsg }));
-  const hooks = { onFrame: (ws: WebSocket, frame: Received, _request: IncomingMessage) => { if (frame.cmd !== 'aibot_respond_msg') ack(ws, frame); } };
-  server.on('connection', (ws, request) => {
-    sockets.push(ws);
-    ws.on('message', raw => {
-      const frame: Received = JSON.parse(raw.toString());
-      frames.push(frame);
-      hooks.onFrame(ws, frame, request);
-    });
+  const hooks = { onFrame: (ws: Peer, frame: Received) => { if (frame.cmd !== 'aibot_respond_msg') ack(ws, frame); } };
+  gateways.set(url, (ws, raw) => {
+    if (!sockets.includes(ws)) sockets.push(ws);
+    const frame: Received = JSON.parse(raw);
+    frames.push(frame);
+    hooks.onFrame(ws, frame);
   });
   let seq = 0;
   const send = (text: string, overrides: Record<string, unknown> = {}, cmd = 'aibot_msg_callback') => {
@@ -144,7 +170,7 @@ async function gateway() {
     return result!;
   };
   const reply = (id: string) => frame(id);
-  return { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`, ack, sockets, hooks, frames, send, reply, frame,
+  return { url, ack, sockets, hooks, frames, send, reply, frame,
     command: async (s: string, overrides?: Record<string, unknown>) => (await reply(send(s, overrides))).body!.stream!.content,
     pushes: () => frames.filter(f => f.cmd === 'aibot_send_msg') };
 }
@@ -167,6 +193,7 @@ function fixture(dir = tempDir(), timing: Partial<NonNullable<ConstructorParamet
     listGroups: vi.fn(async () => groups.map(g => g.summary)),
     getGroup: vi.fn(async (id: string) => { const g = groups.find(g => g.summary.id === id); if (!g) throw new Error('找不到项目组'); return g; }),
     nameOf: () => 'Mock', sendGroupMessage: vi.fn(async (_id: string, _text: string, _mentions?: string[]) => {}),
+    answerApproval: vi.fn(async (_groupId: string, _taskId: string, _askId: string, _choice: string) => {}),
     answerGroup: vi.fn(async (id: string, askId: string, choice: string, note?: string) => {
       groups.find(g => g.summary.id === id)!.events.push(stamp({ type: 'answer', askId, choice, note }));
     }),
@@ -190,19 +217,231 @@ async function connected(patch: WeComBotConfigPatch = {}, timing: Parameters<typ
   return { ...f, gw };
 }
 
+describe('WeComBridge plan approvals', () => {
+  const config: WeComBotConfigPatch = {
+    approvalChatIds: ['room'], allowedUserIds: ['li'], chatBindings: { room: 'g1', other: 'g1' },
+    pushAsks: true, pushTurns: true, pushTaskStatus: true, pushMode: 'full',
+  };
+  const start: GroupEventBody = { type: 'group.task', state: 'start', kind: 'task', taskId: 'private-task', title: 'private-title' };
+  const plan: GroupEventBody = {
+    type: 'ask', planApproval: true, askId: 'private-ask', question: '是否按这个计划开始实现？', detail: 'private-plan',
+    options: ['approve', 'revise', 'cancel'].map(id => ({ id, label: `private-${id}` })),
+  };
+
+  async function pending() {
+    const f = await connected(config);
+    f.events('g1', start, plan);
+    const token = await vi.waitFor(() => {
+      const text = f.gw.pushes().map(frame => frame.body?.markdown?.content).join('\n');
+      const match = /\/approve ([0-9a-f]{24})(?=\s|$)/.exec(text);
+      expect(match).not.toBeNull();
+      expect(text).toContain(`/cancel ${match![1]}`);
+      return match![1];
+    }, poll);
+    return { ...f, token };
+  }
+
+  it.each(['approve', 'cancel'])('routes /%s once through the task-scoped hook, not the ordinary command handlers', async choice => {
+    const { gw, host, token } = await pending();
+    await gw.command(`/${choice} ${token}`);
+    expect(host.answerApproval.mock.calls).toEqual([['g1', 'private-task', 'private-ask', choice]]);
+    await gw.command(`/approve ${token}`);
+    await gw.command(`/cancel ${token}`);
+    expect(host.answerApproval).toHaveBeenCalledTimes(1);
+    expect(host.answerGroup).not.toHaveBeenCalled();
+    expect(host.cancelGroupTask).not.toHaveBeenCalled();
+    expect(host.sendGroupMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects the wrong sender, another bound chat and ordinary commands without consuming the token', async () => {
+    const { gw, host, token } = await pending();
+    await gw.command(`/approve ${token}`, { from: { userid: 'unknown' } });
+    await gw.command(`/cancel ${token}`, { chatid: 'other' });
+    await gw.command(`/revise ${token}`);
+    await gw.command('/answer 1');
+    await gw.command('/stop', { chatid: 'other' });
+    await gw.command('普通消息', { chatid: 'other' });
+    expect(host.answerApproval).not.toHaveBeenCalled();
+    expect(host.answerGroup).not.toHaveBeenCalled();
+    expect(host.cancelGroupTask).not.toHaveBeenCalled();
+    expect(host.sendGroupMessage).not.toHaveBeenCalled();
+    await gw.command(`/approve ${token}`);
+    expect(host.answerApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it('revokes an outstanding token when the plan is answered locally', async () => {
+    const { gw, host, events, token } = await pending();
+    events('g1', { type: 'answer', askId: 'private-ask', choice: 'revise' });
+    await gw.command(`/approve ${token}`);
+    expect(host.answerApproval).not.toHaveBeenCalled();
+    expect(host.answerGroup).not.toHaveBeenCalled();
+  });
+
+  it('rejects a token after five minutes', async () => {
+    const { gw, host, token } = await pending();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_000);
+    try { await gw.command(`/cancel ${token}`); } finally { clock.mockRestore(); }
+    expect(host.answerApproval).not.toHaveBeenCalled();
+    expect(host.cancelGroupTask).not.toHaveBeenCalled();
+  });
+
+  it('requires a user allowlist and an explicit binding for every approval chat, even with a default group', () => {
+    const { bridge } = fixture();
+    expect(() => bridge.saveConfig({ ...config, allowedUserIds: [] })).toThrow(/白名单/);
+    expect(() => bridge.saveConfig({ ...config, approvalChatIds: ['room', 'unbound'], defaultGroupId: 'g1' })).toThrow(/绑定/);
+  });
+
+  it('does not issue or accept approval tokens when approval mode is disabled', async () => {
+    const { bridge, gw, host, events } = await connected({ ...config, approvalChatIds: [] });
+    await gw.command('/help');
+    events('g1', start, plan);
+    expect(await bridge.testPush('room', 'barrier')).toEqual({ ok: true });
+    expect(JSON.stringify(gw.pushes())).not.toMatch(/\/(approve|cancel) [0-9a-f]{24}/);
+    await gw.command(`/approve ${'a'.repeat(24)}`);
+    await gw.command(`/cancel ${'b'.repeat(24)}`);
+    expect(host.answerApproval).not.toHaveBeenCalled();
+    expect(host.answerGroup).not.toHaveBeenCalled();
+    expect(host.cancelGroupTask).not.toHaveBeenCalled();
+    expect(host.sendGroupMessage).not.toHaveBeenCalled();
+  });
+
+  it('keeps a queued message on its own /bind route and restores the default after /unbind', async () => {
+    const { gw, host, bridge } = await connected({ defaultGroupId: 'g1' });
+    const ids = ['/bind 2 --no-history', '第一条', '/unbind', '第二条'].map(text => gw.send(text));
+    const replies = await Promise.all(ids.map(id => gw.reply(id)));
+    expect(replies[0].body?.stream?.content).toContain('发布项目');
+    expect(replies[2].body?.stream?.content).toContain('解除');
+    expect(host.sendGroupMessage.mock.calls).toEqual([['g2', '第一条', []], ['g1', '第二条', []]]);
+    expect(bridge.getStatus().chatBindings).toEqual({});
+  });
+
+  it.each(['/bind 2 --no-history', '/unbind'])('keeps another chat’s slow and queued commands in order across %s', async command => {
+    const { gw, bridge, host, groups } = await connected({ defaultGroupId: 'g1', chatBindings: { other: 'g1' } });
+    const slow = gate();
+    host.getGroup.mockImplementationOnce(async () => { await slow.wait; return groups[0]; });
+    const ids = ['第一条', '/bind 2 --no-history', '第二条'].map(text => gw.send(text));
+    await vi.waitFor(() => expect(host.getGroup).toHaveBeenCalledTimes(1), poll);
+    await gw.command(command, { chatid: 'other' });
+    expect(bridge.getStatus().chatBindings.other).toBe(command === '/unbind' ? undefined : 'g2');
+    const last = gw.send('第三条');
+    slow.release();
+    await gw.reply(last);
+    expect(host.sendGroupMessage.mock.calls).toEqual([['g1', '第一条', []], ['g2', '第二条', []], ['g2', '第三条', []]]);
+    expect(gw.frames.filter(f => ids.includes(f.headers.req_id)).map(f => f.headers.req_id)).toEqual(ids);
+  });
+
+  it.each(['rebind', 'config change', 'round trip', 'reconnect'])('abandons a slow command and its queued side effects after a %s', async change => {
+    const { gw, bridge, host, groups } = await connected({ ...config, approvalChatIds: [] });
+    const slow = gate();
+    host.getGroup.mockImplementationOnce(async () => { await slow.wait; return groups[0]; });
+    const ids = ['旧消息', '/stop', '/bind 1', '/report'].map(text => gw.send(text));
+    await vi.waitFor(() => expect(host.getGroup).toHaveBeenCalledTimes(1), poll);
+    if (change === 'rebind') bridge.bindChat('room', 'g2');
+    if (change === 'config change') {
+      bridge.saveConfig({ pushMode: 'summary' });
+      // A subsequent ordered bind must not revive a queue invalidated by an external save.
+      await gw.command('/bind 2 --no-history', { chatid: 'other' });
+    }
+    if (change === 'round trip') {
+      bridge.saveConfig({ approvalChatIds: ['room'] });
+      bridge.saveConfig({ approvalChatIds: [] });
+    }
+    if (change === 'reconnect') {
+      gw.sockets[0].terminate();
+      await vi.waitFor(() => expect(bridge.getStatus()).toMatchObject({ authenticated: true, stats: { reconnectCount: 1 } }), poll);
+    }
+    // A fresh route must not wait behind a stalled lookup on an invalidated route.
+    await gw.command('新消息');
+    slow.release();
+    await gw.command('/help');
+    expect(host.sendGroupMessage.mock.calls).toEqual([[change === 'rebind' ? 'g2' : 'g1', '新消息', []]]);
+    expect(host.cancelGroupTask).not.toHaveBeenCalled();
+    expect(host.requestGroupReport).not.toHaveBeenCalled();
+    expect(gw.frames.some(f => ids.includes(f.headers.req_id))).toBe(false);
+  });
+
+  it('does not send queued events, welcome, history, catalogs or tests across a mode round trip', async () => {
+    const { gw, bridge, host, groups, events } = await connected({ ...config, approvalChatIds: [] });
+    groups[0].events.push(stamp(message('private-history')));
+    const slow = gate();
+    host.listGroups.mockImplementation(async () => { await slow.wait; return groups.map(g => g.summary); });
+    host.getGroup.mockImplementation(async () => { await slow.wait; return groups[0]; });
+    gw.send('', { chattype: 'single', chatid: undefined, event: { eventtype: 'enter_chat' } }, 'aibot_event_callback');
+    bridge.onGroupChanged('updated', 'g1');
+    events('g1', turn('arch', 'private-turn'));
+    const replay = bridge.replayHistory('g1', { chatId: 'room' });
+    const test = bridge.testPush('room', 'private-test');
+    await vi.waitFor(() => {
+      expect(host.getGroup).toHaveBeenCalledTimes(2);
+      expect(host.listGroups).toHaveBeenCalledTimes(2);
+    }, poll);
+    bridge.saveConfig({ approvalChatIds: ['room'] });
+    const blocked = bridge.testPush('other', 'private-blocked');
+    bridge.saveConfig({ approvalChatIds: [] });
+    slow.release();
+    for (const result of await Promise.all([replay, test, blocked])) expect(result.ok).toBe(false);
+    expect(await bridge.testPush('room', 'barrier')).toEqual({ ok: true });
+    expect(gw.frames.map(f => f.cmd)).toEqual(['aibot_subscribe', 'aibot_send_msg']);
+    expect(gw.pushes()[0].body?.markdown?.content).toBe('barrier');
+  });
+
+  it('invalidates throttled replies, cards and test messages on entering approval-only mode', async () => {
+    const { gw, bridge } = await connected({ ...config, approvalChatIds: [] }, { chatLimits: [{ windowMs: 60_000, max: 1 }] });
+    await gw.command('/help');
+    gw.send('/groups');
+    await vi.waitFor(() => expect(bridge.getStatus().throttle.queued).toBe(2), poll);
+    const pending = bridge.testPush('room', 'private-test');
+    bridge.saveConfig({ approvalChatIds: ['room'] });
+    expect((await pending).ok).toBe(false);
+    expect(bridge.getStatus().throttle.queued).toBe(0);
+    expect(gw.frames.map(f => f.cmd)).toEqual(['aibot_subscribe', 'aibot_respond_msg']);
+  });
+
+  it('does not reuse tokens or queued approval notices after reconnect', async () => {
+    const { gw, bridge, events, host, token } = await pending();
+    const before = gw.pushes().length;
+    events('g1', turn('arch'), turn('arch'));
+    gw.sockets[0].terminate();
+    await vi.waitFor(() => expect(bridge.getStatus()).toMatchObject({ authenticated: true, stats: { reconnectCount: 1 } }), poll);
+    await gw.command(`/approve ${token}`);
+    expect(host.answerApproval).not.toHaveBeenCalled();
+    expect(gw.pushes()).toHaveLength(before);
+  });
+
+  it('sends only generic notices to the approved chat and issues a token only for a running plan decision', async () => {
+    const { gw, events, emit } = await connected(config);
+    // Observe each ineligible ask before a later event can revoke its queued token.
+    events('g1', plan);
+    await vi.waitFor(() => expect(gw.pushes()).toHaveLength(1), poll);
+    expect(JSON.stringify(gw.pushes())).not.toMatch(/\/(approve|cancel)/);
+    events('g1', start, ask('private-other'));
+    await vi.waitFor(() => expect(gw.pushes()).toHaveLength(3), poll);
+    expect(JSON.stringify(gw.pushes())).not.toMatch(/\/(approve|cancel)/);
+    events('g1', turn('arch', 'private-turn'), message('private-message', true),
+      { type: 'result', title: 'private-result', markdown: 'private-body' });
+    emit({ kind: 'groupNotice', groupId: 'g1', level: 'done', title: 'private-notice', body: 'private-details' });
+    // The final plan notice follows all preceding notices in the chat's send queue.
+    events('g1', plan);
+    await vi.waitFor(() => expect(JSON.stringify(gw.pushes())).toContain('/approve '), poll);
+    const frames = gw.pushes();
+    expect(frames.every(frame => frame.body?.chatid === 'room')).toBe(true);
+    const payload = JSON.stringify(frames.map(frame => frame.body));
+    expect(payload.match(/\/approve /g)).toHaveLength(1);
+    expect(payload).not.toMatch(/private-|登录项目|架构师|李总|继续部署|批准 部署|是否按这个计划开始实现|\/answer/);
+  });
+});
+
 describe('WeComBridge over a WebSocket gateway', () => {
   it('handles callbacks following auth in the same read and rotates a manually started socket', async () => {
     const gw = await gateway();
     const { bridge, host } = fixture();
-    gw.hooks.onFrame = (ws, frame, request) => {
+    gw.hooks.onFrame = (ws, frame) => {
       if (frame.cmd !== 'aibot_subscribe') return;
       const first = gw.sockets.length === 1;
       const cb = { cmd: 'aibot_msg_callback', headers: { req_id: first ? 'first' : 'second' },
         body: { from: { userid: 'li' }, msgtype: 'text', text: { content: first ? '第一次' : '第二次' } } };
-      request.socket.cork();
       gw.ack(ws, frame);
       ws.send(JSON.stringify(cb));
-      request.socket.uncork();
     };
     bridge.saveConfig({ wsUrl: gw.url, botId: 'bot', secret: 'first-secret', defaultGroupId: 'g1' });
     bridge.start();
@@ -321,7 +560,7 @@ describe('WeComBridge over a WebSocket gateway', () => {
     const history = groups[0].events;
     history.push(stamp(ask('older')), stamp(ask('pending')), stamp(ask('closed')), stamp({ type: 'answer', askId: 'closed', choice: 'yes' }));
     const status = await gw.command('/STATUS');
-    for (const part of ['登录项目', '空闲', '@架构师', '继续部署？', '2. 暂缓', 'Claude Cage', '在线', '已挂载', 'collab', '5h 0%', '7d 42%']) expect(status).toContain(part);
+    for (const part of ['登录项目', '空闲', '@架构师', '继续部署？', '2. 暂缓', 'Claude Cage', '只读', '挂载 未知', '席位 未知']) expect(status).toContain(part);
     expect(host.getCageStatus).toHaveBeenCalledWith(groups[0].config.cwd);
     host.getCageStatus.mockRejectedValueOnce(new Error('offline'));
     expect(await gw.command('/status')).toContain('暂时无法获取');
@@ -360,7 +599,7 @@ describe('WeComBridge over a WebSocket gateway', () => {
     expect(texts.slice(0, pieces.length)).toEqual(pieces);
     expect(texts.slice(pieces.length)).toEqual([expect.stringContaining('1. 批准 部署\n2. 暂缓'),
       '**✅【登录项目】任务已完成**：发布（验收通过）', '**📄【登录项目】任务结果**\n产物', '**💬【登录项目】CEO(李总)**：检查', 'sentinel']);
-    expect(texts[pieces.length]).toContain('/answer 1');
+    expect(texts[pieces.length]).toContain('本机');
   });
 
   it('routes default pushes to every unbound known chat and prefers explicit bindings', async () => {
@@ -444,6 +683,106 @@ const appConfig = { enabled: true, corpId: 'corp', appSecret: 'private-app-secre
 const json = (body: unknown) => ({ status: 200, text: JSON.stringify(body) });
 
 describe('WeCom self-built app sync', () => {
+  const approvals = { approvalChatIds: ['room'], allowedUserIds: ['li'], chatBindings: { room: 'g1' } };
+
+  it.each(['gettoken', 'create'])('stops in-flight and queued app sync if approval mode changes during %s', async pause => {
+    const slow = gate();
+    const calls: string[] = [];
+    const app = new WeComAppApiClient({ transport: async req => {
+      const action = new URL(req.url).pathname.split('/').pop()!;
+      calls.push(action);
+      if (action === pause) await slow.wait;
+      return action === 'gettoken' ? json({ errcode: 0, access_token: 't' }) : json({ errcode: 86215 });
+    } });
+    const { bridge, host, dir } = fixture(undefined, {}, app);
+    bridge.saveConfig({ appSync: appConfig });
+    const inFlight = bridge.syncGroups();
+    await vi.waitFor(() => expect(calls).toContain(pause), poll);
+    const queued = bridge.syncGroups();
+    bridge.saveConfig(approvals);
+    const blocked = bridge.syncGroups();
+    bridge.onGroupChanged('created', 'g2');
+    bridge.saveConfig({ approvalChatIds: [] });
+    slow.release();
+    for (const result of await Promise.all([inFlight, queued, blocked])) expect(result.ok).toBe(false);
+    expect(calls).toEqual(pause === 'gettoken' ? ['gettoken'] : ['gettoken', 'create']);
+    expect(host.listGroups).toHaveBeenCalledTimes(1);
+    expect(host.getGroup).not.toHaveBeenCalled();
+    expect(fixture(dir).bridge.getStatus()).toMatchObject({ chatBindings: { room: 'g1' }, appSync: { syncedGroups: {} } });
+    expect(bridge.getStatus().appSync.lastSyncAt).toBeUndefined();
+  });
+
+  it('refuses to replay through a synced app chat after it is rebound to a different project', async () => {
+    const sent: unknown[] = [];
+    const app = new WeComAppApiClient({ transport: async req => {
+      if (req.url.includes('/gettoken?')) return json({ errcode: 0, access_token: 't' });
+      if (req.url.includes('/send?')) sent.push(req.body);
+      return json({ errcode: 0 });
+    } });
+    const { bridge, groups, host } = fixture(undefined, {}, app);
+    bridge.saveConfig({ appSync: appConfig });
+    groups[0].events.push(stamp(message('private-history')));
+    expect((await bridge.syncGroups({ groupId: 'g1', replayHistory: false })).ok).toBe(true);
+    bridge.bindChat(deterministicWeComChatId('g1'), 'g2');
+    expect(await bridge.replayHistory('g1')).toMatchObject({ ok: false, count: 0 });
+    expect(host.getGroup).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+
+  it('stops app replay between chunks without advancing the cursor after a configuration change', async () => {
+    const slow = gate();
+    const sends: unknown[] = [];
+    const app = new WeComAppApiClient({ transport: async req => {
+      if (req.url.includes('/gettoken?')) return json({ errcode: 0, access_token: 't' });
+      if (req.url.includes('/send?')) { sends.push(req.body); await slow.wait; }
+      return json({ errcode: 0 });
+    } });
+    const { bridge, groups, events, dir } = fixture(undefined, {}, app);
+    groups[0].events.push(stamp(message('私有'.repeat(2400)), 12));
+    bridge.saveConfig({ appSync: appConfig });
+    const sync = bridge.syncGroups({ groupId: 'g1' });
+    await vi.waitFor(() => expect(sends).toHaveLength(1), poll);
+    events('g1', turn('arch', 'private-turn'));
+    bridge.saveConfig({ ...approvals, chatBindings: { ...bridge.getStatus().chatBindings, room: 'g1' } });
+    slow.release();
+    expect((await sync).ok).toBe(false);
+    expect((await bridge.replayHistory('g1')).ok).toBe(false);
+    expect(fixture(dir).bridge.getStatus().appSync.syncedGroups.g1.replayedSeq).toBeUndefined();
+    expect(sends).toHaveLength(1);
+  });
+
+  it('does not let a late WS failure or a queued test reach an app chat after reconnect', async () => {
+    const gw = await gateway();
+    const sent: unknown[] = [];
+    const app = new WeComAppApiClient({ transport: async req => {
+      if (req.url.includes('/gettoken?')) return json({ errcode: 0, access_token: 't' });
+      if (req.url.includes('/send?')) sent.push(req.body);
+      return json({ errcode: 0 });
+    } });
+    const { bridge } = fixture(undefined, {}, app);
+    bridge.saveConfig({ appSync: appConfig, enabled: true, botId: 'bot', secret: 's', wsUrl: gw.url });
+    await vi.waitFor(() => expect(bridge.getStatus().authenticated).toBe(true), poll);
+    expect((await bridge.syncGroups({ groupId: 'g1', replayHistory: false })).ok).toBe(true);
+    gw.hooks.onFrame = (ws, f) => { if (f.cmd === 'aibot_subscribe') gw.ack(ws, f); };
+    const first = bridge.testPush(undefined, 'in-flight');
+    const queued = bridge.testPush(undefined, 'queued');
+    await vi.waitFor(() => expect(gw.pushes()).toHaveLength(1), poll);
+    gw.sockets[0].terminate();
+    await vi.waitFor(() => expect(bridge.getStatus()).toMatchObject({ authenticated: true, stats: { reconnectCount: 1 } }), poll);
+    expect((await first).ok).toBe(false);
+    expect((await queued).ok).toBe(false);
+    expect(sent).toEqual([]);
+    expect(gw.pushes()).toHaveLength(1);
+  });
+
+  it('keeps app delivery closed when the last approval group is deleted', async () => {
+    const { bridge, listeners, dir } = fixture();
+    bridge.saveConfig({ ...approvals, appSync: appConfig });
+    bridge.onGroupChanged('deleted', 'g1');
+    await vi.waitFor(() => expect(bridge.getStatus().approvalChatIds).toEqual([]), poll);
+    expect(listeners.size).toBe(0);
+    expect(fixture(dir).bridge.getStatus()).toMatchObject({ enabled: false, appSync: { enabled: false }, chatBindings: {} });
+  });
   it('expires tokens early, isolates routes, and rejects non-local HTTP before sending credentials', async () => {
     let tokens = 0;
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
@@ -634,6 +973,33 @@ describe('WeCom self-built app sync', () => {
 });
 
 describe('WeCom interactive catalog and history', () => {
+  it('never replays into an unrelated recent chat or an explicitly conflicting binding', async () => {
+    const { bridge, gw, host, groups } = await connected({ chatBindings: { other: 'g2' } });
+    groups[0].events.push(stamp(message('private-history')));
+    await gw.command('/help', { chatid: 'other' });
+    expect(await bridge.replayHistory('g1')).toMatchObject({ ok: false, count: 0 });
+    expect(await bridge.replayHistory('g1', { chatId: ' other ' })).toMatchObject({ ok: false, count: 0 });
+    // Recency alone is not an association, even if no explicit binding conflicts.
+    await gw.command('/help', { chatid: 'unbound' });
+    expect(await bridge.replayHistory('g1')).toMatchObject({ ok: false, count: 0 });
+    expect(host.getGroup).not.toHaveBeenCalled();
+    expect(gw.pushes()).toHaveLength(0);
+
+    expect(await bridge.replayHistory('g1', { chatId: ' manual ' })).toEqual({ ok: true, count: 1 });
+    bridge.bindChat('room', 'g1');
+    expect(await bridge.replayHistory('g1')).toEqual({ ok: true, count: 1 });
+    expect(gw.pushes().map(f => f.body?.chatid)).toEqual(['manual', 'room']);
+    expect(gw.pushes().every(f => f.body?.markdown?.content.includes('private-history'))).toBe(true);
+  });
+
+  it('uses the unbound default chat for history but never a newer chat bound elsewhere', async () => {
+    const { bridge, gw, groups } = await connected({ defaultGroupId: 'g1', chatBindings: { other: 'g2' } });
+    groups[0].events.push(stamp(message('default-history')));
+    await gw.command('/help');
+    await gw.command('/help', { chatid: 'other' });
+    expect(await bridge.replayHistory('g1')).toEqual({ ok: true, count: 1 });
+    expect(gw.pushes().map(f => f.body?.chatid)).toEqual(['room']);
+  });
   it('publishes catalog changes to DMs and honors the autoPushCatalog switch', async () => {
     const { gw, bridge, groups } = await connected();
     const dm = { chatid: undefined, chattype: 'single' };

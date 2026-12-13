@@ -93,7 +93,7 @@ describe('协作模式（演示 agent 端到端）', () => {
       mode: 'arena',
       cwd,
       participants: [mockP('c1', 'contestant', 'edit'), mockP('c2', 'contestant', 'edit'), mockP('c3', 'contestant', 'edit')],
-      options: { checkCommand: 'test -d mock-output' },
+      options: { checkCommand: `node -e "process.exit(require('fs').statSync('mock-output').isDirectory() ? 0 : 1)"` },
     });
     expect(summary.status).toBe('done');
     expect(ofType(events, 'answer')[0].choice).toBe('init'); // 先询问初始化 git

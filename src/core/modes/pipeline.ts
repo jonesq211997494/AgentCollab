@@ -2,7 +2,7 @@
 import type { RunContext, TurnResult } from '../engine/context';
 import { issuesList, join, jsonFormat, preamble, section } from '../engine/prompts';
 import { changesSince, snapshot, type Changes } from '../git';
-import { mapLimit } from '../util';
+import { CancelledError, mapLimit } from '../util';
 import { parseVerdict, replyOf, severityCounts, who, type Issue, type Verdict } from './common';
 
 export async function runPipeline(ctx: RunContext): Promise<void> {
@@ -45,16 +45,16 @@ export async function runPipeline(ctx: RunContext): Promise<void> {
           { id: 'revise', label: '按我的意见重新规划' },
           { id: 'cancel', label: '取消运行', danger: true },
         ],
-        { detail: plan, allowNote: true },
+        { detail: plan, allowNote: true, planApproval: true },
       );
       if (ans.choice === 'cancel') {
-        ctx.note('你取消了运行。', 'warn');
-        return;
+        throw new CancelledError('你取消了运行。');
       }
       if (ans.choice === 'approve') {
         if (ans.note?.trim()) plan += `\n\n**Additional instructions from the user:** ${ans.note.trim()}`;
         break;
       }
+      if (ans.choice !== 'revise' || revision === 4) throw new CancelledError('计划未获批准，已停止实现');
       const feedback = ans.note?.trim() || 'Please improve the plan.';
       const revisePrompt = `The user reviewed your plan and requested changes:\n\n${feedback}\n\nRevise the plan accordingly and reply with the complete updated plan.`;
       planTurn = await ctx.ask(planner, revisePrompt, {

@@ -107,7 +107,7 @@ export function formatGroupEvent(event: GroupEventBody, groupName: string, names
     case 'ask':
       if (!config.pushAsks) return;
       return [`**❓【${groupName}】${event.question}**`, event.detail, ...event.options.map((o, i) => `${i + 1}. ${o.label}`),
-        '> 直接回复 `/answer 1`（或仅回复数字 `1`）即可确认继续，可附补充说明。'].filter(Boolean).join('\n');
+        '> 请在本机核对并回答此问题。'].filter(Boolean).join('\n');
     case 'group.task':
       if (!config.pushTaskStatus) return;
       switch (event.state) {

@@ -3,16 +3,17 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { stat } from 'node:fs/promises';
-import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   DEFAULT_BUDGET_POLICY,
   TEAM_PRESETS,
   type AttachmentUpload,
   type AutomationJob,
   type AutomationJobInput,
-  type AutomationReviewStatus,
+  type AutomationPreview,
+  type ReviewSnapshot,
+  type ReviewAction,
   type AutomationRunRecord,
   type BudgetStatus,
   type CageNodeStatus,
@@ -132,7 +133,7 @@ import { buildSummaryHandoff, exportGroupReport } from './export';
 import { deleteWorkspaceRule, formatRulesForPrompt, loadWorkspaceRules, saveWorkspaceRule } from './rules';
 import { evaluateBudget, groupUsage, normalizeBudgetPolicy, normalizeGuardrailPolicy, WorkbenchPolicyStore } from './budget';
 import { extractArtifactsFromEvents, saveArtifactToFile } from './artifacts';
-import { detectCageStatus } from './cage/status';
+import { detectCageStatus, isCageAcp } from './cage/status';
 import { LocalDocIndex } from './search/docs';
 import { AutomationManager, type AutomationExecContext } from './automation';
 import { RemoteControlServer } from './remote/server';
@@ -188,20 +189,6 @@ const MEMBER_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const RESERVED_IDS = new Set(['reporter', 'coordinator', 'planner', 'supervisor', 'recorder', 'chooser', 'user', 'system', 'ceo']);
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
 const sameName = (a: string, b: string) => oneLine(a).toLowerCase() === oneLine(b).toLowerCase();
-
-function tcpPortOpen(host: string, port: number, timeoutMs = 250): Promise<boolean> {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false);
-  return new Promise((resolvePromise) => {
-    const socket = createConnection({ host, port });
-    const finish = (ok: boolean) => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolvePromise(ok);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    socket.once('error', () => finish(false)).once('connect', () => finish(true));
-  });
-}
 
 async function openExternalUrlSafe(url: string): Promise<{ ok: boolean; error?: string }> {
   if (process.versions.electron) {
@@ -364,6 +351,15 @@ export class AppService extends EventEmitter implements CollabApi {
       prepareResume: (agent, sessionId, cwd, style) => this.accounts.prepareResume(agent, sessionId, cwd, style),
     };
     this.groupHost = {
+      rulesFor: async (cwd, text) => {
+        const refs = [...text.matchAll(/(?:^|\s)#([^\s#]+)/g)].map(m => m[1]);
+        const matched = (await loadWorkspaceRules(cwd, refs)).filter(r => r.matched && r.body);
+        return matched.length ? formatRulesForPrompt(matched, 3000).trim() : '';
+      },
+      limited: id => {
+        const account = this.accounts.active(id);
+        return !!account && this.accounts.isLimited(account);
+      },
       policies: (groupId) => this.groupPolicies(groupId),
       settings: () => this.settings,
       drivers: () => this.currentDrivers(),
@@ -469,9 +465,14 @@ export class AppService extends EventEmitter implements CollabApi {
       nameOf: id => this.nameOf(id),
       sendGroupMessage: (id, text, mentions) => this.sendGroupMessage(id, text, mentions),
       cancelGroupTask: id => this.cancelGroupTask(id),
-      answerGroup: (id, askId, choice, note) => this.answerGroup(id, askId, choice, note),
+      answerGroup: async () => { throw new Error('请使用绑定会话的一次性审批编号，或在本机回答'); },
+      answerApproval: async (id, task, ask, choice) => {
+        const rt = this.groups.get(id);
+        if (!rt) throw new Error('该任务已结束');
+        rt.answerApproval(task, ask, choice);
+      },
       requestGroupReport: id => this.requestGroupReport(id),
-      getCageStatus: cwd => this.wbGetCageStatus(cwd, true),
+      getCageStatus: cwd => this.wbGetCageStatus(cwd),
       subscribePush: fn => {
         this.on('push', fn);
         return () => this.off('push', fn);
@@ -835,6 +836,7 @@ export class AppService extends EventEmitter implements CollabApi {
     await this.init();
     const old = this.settings.customAgents.find((d) => d.id === id);
     if (!old) throw new Error('找不到这个 agent（可能已经被删除）');
+    if (isCageAcp(old) && this.inUse(id)) throw new Error('Cage 成员正在使用中，任务结束后再核对路径');
     const def: CustomAgentDef = { ...normalizeCustomAgent(input), id };
     if (old.registry) def.registry = old.registry;
     if (!def.icon && old.icon) def.icon = old.icon;
@@ -984,6 +986,7 @@ export class AppService extends EventEmitter implements CollabApi {
     }
     const def = this.settings.customAgents.find((d) => d.id === id);
     if (def?.kind !== 'acp') throw new Error(`${this.nameOf(id)} 没有可以在这里发起的登录方式`);
+    if (isCageAcp(def)) throw new Error('请在 Cage 本机界面核对登录');
     const m = (this.statusCache.get(id)?.authMethods ?? this.lastAuthMethods.get(id))?.find((x) => x.id === methodId);
     if (!m) throw new Error('这个登录方式已经不在了，请点「重新检测」后再试');
     const settings = this.settings.agents[id] ?? {};
@@ -1689,6 +1692,9 @@ export class AppService extends EventEmitter implements CollabApi {
     const groups = changes ? await this.groupsWith(cur.id) : [];
     const busy = groups.find((g) => g.running);
     if (busy) throw new Error(`${cur.name}所在的项目组「${busy.config.name}」正在做任务，等它做完（或者先停止）再改名字、agent 或模型`);
+    if (p.agent && !['claude', 'codex', 'mock'].includes(p.agent) && groups.some(g => g.config.reviewerId === cur.id)) {
+      throw new Error('请先更换独立审查员，再切换到不支持只读审查的 Agent');
+    }
     const e = await this.staff.update(cur.id, p);
     if (e.name !== cur.name || e.agent !== cur.agent || (e.model ?? '') !== (cur.model ?? '')) {
       for (const g of groups) {
@@ -1736,7 +1742,7 @@ export class AppService extends EventEmitter implements CollabApi {
     const out: GroupRuntime[] = [];
     for (const r of await this.groupStore.list()) {
       const cfg = this.groups.get(r.id)?.config ?? r.config;
-      if (!cfg?.members?.some((m) => m.employeeId === employeeId)) continue;
+      if (cfg?.reviewerId !== employeeId && !cfg?.members?.some((m) => m.employeeId === employeeId)) continue;
       const rt = await this.loadGroup(r.id);
       if (rt) out.push(rt);
     }
@@ -1895,6 +1901,11 @@ export class AppService extends EventEmitter implements CollabApi {
       if (REPORTER_ALIASES.some((a) => a.toLowerCase() === n)) throw new Error(`成员不能叫「${m.label}」（这是汇报员的称呼）`);
       if (OVERSIGHT_NAMES.some((a) => a.toLowerCase() === n)) throw new Error(`成员不能叫「${m.label}」（这是规划师、监工或记录员的称呼）`);
     }
+    const reviewer = typeof c.reviewerId === 'string' && c.reviewerId ? this.staff.get(c.reviewerId) : undefined;
+    if (c.reviewerId && (!reviewer || seen.has(reviewer.id) || !['claude', 'codex', 'mock'].includes(reviewer.agent))) {
+      throw new Error('请选一位不参与实现、支持只读审查的独立员工');
+    }
+    if (reviewer) this.requireKnownAgent(reviewer.agent, '独立审查员');
     const coordinator = members.some((m) => m.id === c.coordinator) ? c.coordinator! : members[0].id;
 
     let reporter: GroupReporter | null = null;
@@ -1921,6 +1932,9 @@ export class AppService extends EventEmitter implements CollabApi {
       reporter,
       planner: this.normalizePlanner(c.planner),
       supervisor: this.normalizeSupervisor(c.supervisor),
+      ...(c.smartScheduling === true ? { smartScheduling: true } : {}),
+      ...(c.checkpoint === true ? { checkpoint: true } : {}),
+      ...(reviewer ? { reviewerId: reviewer.id } : {}),
     };
   }
 
@@ -1987,6 +2001,12 @@ export class AppService extends EventEmitter implements CollabApi {
   }
 
   /** style：这条消息（交给全组的任务）用哪种协同方式；不给就按项目组的设置 */
+  /** Desktop recovery has a dedicated, origin-checked IPC channel. Not a web API. */
+  async recovery(groupId: string, command: import('../shared/types').RecoveryCommand) {
+    const rt = await this.group(groupId);
+    return rt.recovery(command, () => this.assertBudget(groupId));
+  }
+
   async sendGroupMessage(groupId: string, text: string, mentions?: string[], style?: GroupStyle): Promise<void> {
     const rt = await this.group(groupId);
     await this.dispatchGroup(rt, text, { mentions, style });
@@ -2126,6 +2146,11 @@ export class AppService extends EventEmitter implements CollabApi {
     this.ceo!.send(String(text ?? ''));
   }
 
+  async updateCeoBoard(command: import('../shared/ceoBoard').BoardCommand): Promise<void> {
+    await this.init();
+    this.ceo!.updateBoard(command);
+  }
+
   async cancelCeo(): Promise<void> {
     await this.init();
     this.ceo!.cancel();
@@ -2230,6 +2255,7 @@ export class AppService extends EventEmitter implements CollabApi {
     const rt = await this.group(groupId);
     if (rt.running) throw new Error(`「${rt.config.name}」正在做任务，等它做完再调人`);
     const c = rt.config;
+    if (c.reviewerId && employeeIds.includes(c.reviewerId)) throw new Error('独立审查员不可调入实现组');
     const have = new Set(c.members.map((m) => m.employeeId));
     const add: Employee[] = [];
     for (const id of employeeIds) {
@@ -2273,6 +2299,7 @@ export class AppService extends EventEmitter implements CollabApi {
     const groups = await this.groupsWith(e.id);
     const busy = groups.find((g) => g.running);
     if (busy) throw new Error(`${e.name}所在的项目组「${busy.config.name}」正在做任务，等它做完再解聘`);
+    if (groups.some(g => g.config.reviewerId === id)) throw new Error('请先在项目组设置中更换独立审查员');
     const only = groups.find((g) => g.config.members.length <= 1);
     if (only) throw new Error(`${e.name}是项目组「${only.config.name}」唯一的成员，先给这个组调别人进去，再解聘`);
     for (const g of groups) await this.removeMember(g, e.id);
@@ -2437,12 +2464,14 @@ export class AppService extends EventEmitter implements CollabApi {
 
   async wbGetCageStatus(cwd?: string, live?: boolean, force?: boolean): Promise<CageNodeStatus> {
     await this.init();
-    return detectCageStatus({
+    const status = await detectCageStatus({
       projectDir: cwd ? resolve(expandHome(String(cwd))) : undefined,
       customAgents: this.settings.customAgents,
-      live: Boolean(live),
-      force: Boolean(force),
     });
+    // Do not export configured project paths through IPC or the mobile API.
+    delete status.inheritedFrom;
+    delete status.projectDir;
+    return status;
   }
 
   async wbOpenCageView(
@@ -2457,50 +2486,7 @@ export class AppService extends EventEmitter implements CollabApi {
     const base = (/^https?:\/\//i.test(rawBase) ? rawBase : 'http://127.0.0.1:18924').replace(/\/+$/, '');
     const url = `${base}#${safeView}${normDir ? `?dir=${encodeURIComponent(normDir)}` : ''}`;
 
-    let uiHost = '127.0.0.1';
-    let uiPort = 18924;
-    try {
-      const parsed = new URL(base);
-      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
-        uiHost = '127.0.0.1';
-        uiPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
-      }
-    } catch {
-      /* 使用默认 127.0.0.1:18924 */
-    }
-
-    const inTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
-    if (!inTest && cage.acpScriptPath && !(await tcpPortOpen(uiHost, uiPort, 250))) {
-      const serverScript = resolve(dirname(cage.acpScriptPath), '..', 'server.mjs');
-      try {
-        const info = await stat(serverScript);
-        if (info.isFile()) {
-          const env = await getAgentEnv();
-          const preferred = cage.acpCommand || 'node';
-          const resolvedNode = which(preferred, env) || which('node', env);
-          const spawnCmd = resolvedNode || process.execPath;
-          const spawnEnv = resolvedNode ? env : { ...env, ELECTRON_RUN_AS_NODE: '1' };
-          const child = spawn(spawnCmd, [serverScript], {
-            cwd: dirname(serverScript),
-            env: spawnEnv,
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          child.on('error', () => undefined);
-          child.unref();
-
-          const deadline = Date.now() + 2500;
-          while (Date.now() < deadline) {
-            await sleep(150);
-            if (await tcpPortOpen(uiHost, uiPort, 200)) break;
-          }
-        }
-      } catch {
-        /* 找不到 server.mjs 或拉起失败时继续尝试打开 URL */
-      }
-    }
-
+    // A deep link may open an existing UI, never infer or spawn a server from an ACP path.
     const opened = await openExternalUrlSafe(url);
     return opened.ok ? { ok: true, url } : { ok: false, url, error: opened.error };
   }
@@ -2573,9 +2559,14 @@ export class AppService extends EventEmitter implements CollabApi {
     return this.automations.listRuns(limit);
   }
 
-  async wbDecideAutomationRun(runId: string, decision: Extract<AutomationReviewStatus, 'merged' | 'discarded'>): Promise<AutomationRunRecord> {
+  async wbPreviewAutomationRun(runId: string): Promise<AutomationPreview> {
     await this.init();
-    return this.automations.decideRun(runId, decision);
+    return this.automations.previewRun(runId);
+  }
+
+  async wbDecideAutomationRun(runId: string, decision: ReviewAction, expected: ReviewSnapshot): Promise<AutomationRunRecord> {
+    await this.init();
+    return this.automations.decideRun(runId, decision, expected);
   }
 
   async wbGetRemoteStatus(): Promise<RemoteServerStatus> {
@@ -2659,7 +2650,7 @@ export class AppService extends EventEmitter implements CollabApi {
       groups,
       ceo: this.ceo?.summary(),
       ceoEvents: this.ceo ? [...this.ceo.events] : [],
-      automationRuns: this.automations.listRuns(50),
+      automationRuns: this.automations.listRuns(0),
       lessons: this.lessons.list(),
       budgetPaused,
     });

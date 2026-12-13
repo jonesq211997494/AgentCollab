@@ -346,7 +346,7 @@ function ceoPlan(p: string): MockPlan {
     actions.push({ type: 'hire', name: hired, title: '测试工程师', focus: '自动化测试', intro: '负责写测试、找问题。', skills: ['测试'], agent, reason: '需要有人专门写测试' });
   }
   let team = teams[0]?.code ?? '';
-  const folder = /(?:^|[\s在用到])((?:\/|~\/)[^\s，。；、]+)/.exec(last)?.[1];
+  const folder = /(?:^|[\s在用到])((?:\/|~\/|[a-zA-Z]:[\\/])[^\s，。；、]+)/.exec(last)?.[1];
   if (/建/.test(last) && /组/.test(last) && folder) {
     const name = /建(?:一个|个)?([^\s，。在用]{1,12}?组)/.exec(last)?.[1] ?? '新项目组';
     const members = hired ? [hired] : names.length ? ['E1'] : [];

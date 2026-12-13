@@ -4,7 +4,9 @@ import type {
   AttachmentUpload,
   AutomationJob,
   AutomationJobInput,
-  AutomationReviewStatus,
+  AutomationPreview,
+  ReviewSnapshot,
+  ReviewAction,
   AutomationRunRecord,
   BudgetStatus,
   CageNodeStatus,
@@ -593,7 +595,7 @@ export type RunEventBody =
     }
   /** mistake：团队自己的评审、复核打回了工作（监工总结错误记忆时参考） */
   | { type: 'note'; level: 'info' | 'success' | 'warn' | 'error'; text: string; mistake?: boolean }
-  | { type: 'ask'; askId: string; question: string; detail?: string; options: AskOption[]; allowNote?: boolean }
+  | { type: 'ask'; planApproval?: true; askId: string; question: string; detail?: string; options: AskOption[]; allowNote?: boolean }
   | { type: 'answer'; askId: string; choice: string; note?: string }
   | {
       type: 'check';
@@ -833,7 +835,21 @@ export interface GroupReporter {
   everyMin: number;
 }
 
+export interface RecoveryView {
+  damaged?: true;
+  revision: string;
+  taskId: string;
+  step: number;
+  blocked?: string;
+  assignments: {pid: string; name: string; instruction: string; state: 'pending' | 'uncertain' | 'done' | 'skipped'}[];
+}
+export type RecoveryCommand = {action:'inspect'} | {action:'discard'; revision:string; confirmed:true} |
+  {action:'resume'; revision:string; confirmed:true; skipUncertain:string[]};
+
 export interface GroupConfig {
+  smartScheduling?: boolean;
+  checkpoint?: boolean;
+  reviewerId?: string;
   name: string;
   /** 项目文件夹：成员在这里读写代码 */
   cwd: string;
@@ -932,6 +948,8 @@ export type GroupEventBody =
       style?: GroupStyle;
       error?: string;
       accepted?: boolean;
+      review?: { verdict: 'approved' | 'needs_changes' | 'unknown'; summary: string };
+      resumedFrom?: string;
       msgIds?: string[];
     }
   /** 项目蓝图更新了：规划师规划时改的，或者你自己改的 */
@@ -993,6 +1011,7 @@ export interface CeoConfig {
 export type CeoStatus = 'idle' | 'running' | 'waiting';
 
 export interface CeoSummary {
+  board?: import('./ceoBoard').BoardItem[];
   /** 还没任命时为空 */
   config?: CeoConfig;
   status: CeoStatus;
@@ -1050,7 +1069,10 @@ export type CeoEventBody =
   | Exclude<RunEventBody, { type: 'run.start' } | { type: 'run.status' }>
   | { type: 'ceo.config'; config: CeoConfig; reason: 'created' | 'updated' }
   /** 你对 CEO 说的话 */
-  | { type: 'ceo.message'; msgId: string; text: string }
+  | { type: 'ceo.message'; msgId: string; text: string; boardIds?: string[]; planOnly?: boolean }
+  | { type: 'ceo.board'; items: import('./ceoBoard').BoardItem[] }
+  | { type: 'ceo.link'; id: string; task: import('./ceoBoard').BoardTask }
+  | { type: 'ceo.started'; msgId: string }
   /** CEO 开始、结束处理一件事 */
   | { type: 'ceo.turn'; turnKey: string; state: CeoTurnState; trigger: CeoTrigger; title: string; error?: string }
   /** CEO 对你说的话 */
@@ -1166,6 +1188,7 @@ export interface CollabApi {
   setupCeo(config: CeoConfig): Promise<CeoSummary>;
   /** 对 CEO 说话 */
   sendCeoMessage(text: string): Promise<void>;
+  updateCeoBoard(command: import('./ceoBoard').BoardCommand): Promise<void>;
   /** 让 CEO 停下手上的事（已经交给项目组的任务不受影响，要停去项目组里停） */
   cancelCeo(): Promise<void>;
   /** 批准或者拒绝 CEO 的提议（招聘、解聘） */
@@ -1234,7 +1257,8 @@ export interface CollabApi {
   wbDeleteAutomation(id: string): Promise<void>;
   wbRunAutomationNow(id: string): Promise<AutomationRunRecord>;
   wbListAutomationRuns(limit?: number): Promise<AutomationRunRecord[]>;
-  wbDecideAutomationRun(runId: string, decision: Extract<AutomationReviewStatus, 'merged' | 'discarded'>): Promise<AutomationRunRecord>;
+  wbPreviewAutomationRun(runId: string): Promise<AutomationPreview>;
+  wbDecideAutomationRun(runId: string, decision: ReviewAction, expected: ReviewSnapshot): Promise<AutomationRunRecord>;
   wbGetRemoteStatus(): Promise<RemoteServerStatus>;
   wbStartRemote(override?: Partial<RemoteServerConfig>): Promise<RemoteServerStatus>;
   wbStopRemote(): Promise<RemoteServerStatus>;
@@ -1299,6 +1323,7 @@ export const API_METHODS: (keyof CollabApi)[] = [
   'getCeo',
   'setupCeo',
   'sendCeoMessage',
+  'updateCeoBoard',
   'cancelCeo',
   'decideCeoProposal',
   'answerCeo',
@@ -1349,6 +1374,7 @@ export const API_METHODS: (keyof CollabApi)[] = [
   'wbDeleteAutomation',
   'wbRunAutomationNow',
   'wbListAutomationRuns',
+  'wbPreviewAutomationRun',
   'wbDecideAutomationRun',
   'wbGetRemoteStatus',
   'wbStartRemote',
@@ -1468,6 +1494,8 @@ export interface MonitorState {
 
 /** 界面可用的桥接对象（Electron preload 注入为 window.collab；网页调试模式由 WebSocket 实现） */
 export interface CollabBridge {
+  /** Desktop main frame only; never register in API_METHODS. */
+  recovery?: (id: string, command: RecoveryCommand) => Promise<RecoveryView | null>;
   call<K extends keyof CollabApi>(method: K, ...args: Parameters<CollabApi[K]>): ReturnType<CollabApi[K]>;
   subscribe(listener: (msg: PushMessage) => void): () => void;
   /** 打开系统目录选择框；不支持时返回 null */

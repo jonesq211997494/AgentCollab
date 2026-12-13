@@ -48,6 +48,11 @@ afterAll(() => {
 /** 包一层 shell 脚本：用当前的 node 运行假的 Claude Code（临时目录支持可执行权限） */
 function fakeClaude(): string {
   const dir = tempDir('ac-fake-bin-');
+  if (process.platform === 'win32') {
+    const shim = join(dir, 'claude.cmd');
+    writeFileSync(shim, `@echo off\r\nchcp 65001 >nul\r\n"${process.execPath}" "${FIXTURE}" %*\r\n`);
+    return shim;
+  }
   const bin = join(dir, 'claude');
   writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`);
   chmodSync(bin, 0o755);
@@ -106,7 +111,8 @@ describe('CLI 窗口：终端', () => {
     expect(started.term).toBe('running');
     expect(started.sessionId).toMatch(UUID);
     expect(started.sessionFrom).toBe('preset');
-    // 指定的编号真的传给了 CLI
+    // 欢迎语和编号可能分两批推送，等待完整编号到达。
+    await waitFor(() => term(w.id).includes(`session ${started.sessionId}`), '传给 CLI 的会话编号');
     expect(term(w.id)).toContain(`session ${started.sessionId}`);
 
     await svc.cliInput(w.id, 'hello\r');

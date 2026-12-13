@@ -8,6 +8,8 @@ import { delimiter, isAbsolute, join } from 'node:path';
 export interface ProcOptions {
   command: string;
   args: string[];
+  /** 仅用于调用 cmd.exe /s /c 的整条验证命令；其他进程保留逐参数转义。 */
+  windowsVerbatimArguments?: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
   stdin?: string;
@@ -79,6 +81,7 @@ export function runProcess(o: ProcOptions): Promise<ProcResult> {
     try {
       child = spawn(o.command, o.args, {
         cwd: o.cwd,
+        windowsVerbatimArguments: o.windowsVerbatimArguments,
         env: o.env,
         stdio: ['pipe', 'pipe', 'pipe'],
         // POSIX 下放进独立进程组，取消时可以整组杀掉
@@ -165,10 +168,11 @@ export async function execShell(
 ): Promise<{ code: number | null; output: string; timedOut: boolean; cancelled: boolean; error?: string }> {
   const isWin = process.platform === 'win32';
   const command = isWin ? process.env.ComSpec || 'cmd.exe' : '/bin/sh';
-  const args = isWin ? ['/d', '/s', '/c', commandLine] : ['-c', commandLine];
+  const args = isWin ? ['/d', '/s', '/c', '"' + commandLine + '"'] : ['-c', commandLine];
   const r = await runProcess({
     command,
     args,
+    windowsVerbatimArguments: isWin,
     cwd: opts.cwd,
     env: opts.env,
     timeoutMs: opts.timeoutMs ?? 10 * 60_000,
@@ -183,7 +187,9 @@ export function which(command: string, env: NodeJS.ProcessEnv): string | undefin
   if (!command) return undefined;
   const isWin = process.platform === 'win32';
   const exts = isWin ? (env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').map((e) => e.toLowerCase()) : [''];
-  const candidates = (base: string) => (isWin ? [base, ...exts.map((e) => base + e)] : [base]);
+  // npm 会同时放置无扩展名的 sh 脚本和同名 .cmd。优先选择 Windows 命令，显式扩展名不再追加。
+  const candidates = (base: string) => isWin && !exts.some(ext => base.toLowerCase().endsWith(ext))
+    ? [...exts.map(ext => base + ext), base] : [base];
   const isFile = (p: string) => {
     try {
       return existsSync(p) && statSync(p).isFile();

@@ -158,13 +158,15 @@ describe('automation scheduler and review queue', () => {
       await writeFile(join(path, 'review.txt'), 'results'); return { summary: 'review me' };
     } });
     const job = manager.createJob({ ...jobInput, cwd: base, useWorktree: true });
+    manager.updateJob(job.id, { setupScript: win ? '.agentcollab/setup.ps1' : '.agentcollab/setup.sh' });
     const first = await manager.runJobNow(job.id); expect(first.error).toBeUndefined();
     expect(first.diffStat).toContain('review.txt'); expect(first.branch).toBe(`agentcollab/auto-${first.id}`);
     expect(existsSync(join(base, 'review.txt'))).toBe(false);
-    await manager.decideRun(first.id, 'discarded'); expect(existsSync(first.worktreePath!)).toBe(false); expect(existsSync(join(base, 'review.txt'))).toBe(false);
+    await manager.decideRun(first.id, 'discarded', await manager.previewRun(first.id)); expect(existsSync(first.worktreePath!)).toBe(false); expect(existsSync(join(base, 'review.txt'))).toBe(false);
     const second = await manager.runJobNow(job.id); manager.deleteJob(job.id);
     expect(new AutomationManager(dir).listRuns(1)[0].id).toBe(second.id);
-    const merged = await new AutomationManager(dir).decideRun(second.id, 'merged');
+    const reopened = new AutomationManager(dir);
+    const merged = await reopened.decideRun(second.id, 'merged', await reopened.previewRun(second.id));
     expect(merged.status).toBe('merged'); expect(existsSync(second.worktreePath!)).toBe(false); expect(await readFile(join(base, 'review.txt'), 'utf8')).toBe('results');
   }, 60_000);
   it('a worktree check that changes nothing is done and cleans up its worktree and branch', async () => {

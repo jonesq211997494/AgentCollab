@@ -51,6 +51,11 @@ import { FileGuard, agentGuard, changeLines, guardPromptNote } from '../guard';
 import type { BudgetStatus, GuardrailPolicy, WorkbenchGroupMeta } from '../../shared/workbench';
 import { mergeDelta } from '../engine/events';
 import { inspectRepo } from '../git';
+import { isPlanDecision } from '../wecom/approvals';
+import { costs, schedule, usable, type Assignment } from './scheduler';
+import { batchSource, BatchJournal, DamagedJournal, digest, preview, workspace, type Journal } from './recovery';
+import { captureReview, reviewTask } from './review';
+import type { RecoveryCommand, RecoveryView } from '../../shared/types';
 import { MODE_RUNNERS } from '../modes';
 import { redactDeep, redactText } from '../secrets';
 import { emptyGroupState, type GroupRecord, type GroupStore } from '../store';
@@ -64,6 +69,8 @@ import { clip, hhmm, languageRule, recentConv, reporterPrompts, tailActivity, te
 
 /** 项目组需要的服务（由 AppService 提供） */
 export interface GroupHost {
+  rulesFor?(cwd: string, text: string): Promise<string>;
+  limited?(agent: AgentId): boolean;
   settings(): Settings;
   /** 现在能用的 driver（开始任务时固定下来） */
   drivers(): Record<AgentId, AgentDriver>;
@@ -135,7 +142,14 @@ export interface SendExtra {
   cwd?: string;
 }
 
+interface Batch { log: BatchJournal; data: Journal }
 interface Job {
+  msgIds: string[];
+  batch?: Batch;
+  resumed?: boolean;
+  identity?: string;
+  review?: Awaited<ReturnType<typeof reviewTask>>;
+  reviewerKey?: string;
   taskId: string;
   kind: 'task' | 'direct';
   title: string;
@@ -294,6 +308,10 @@ export class GroupRuntime {
   private readonly dangling = new Map<string, string>();
   private pending: PendingMsg[] = [];
   private job?: Job;
+  private recovering = false;
+  private recoveryCancelled = false;
+  private damaged?: DamagedJournal;
+  private outstanding = false;
   private readonly waiters = new Map<string, (a: { choice: string; note?: string }) => void>();
   private replyWaiter?: (m: PendingMsg[]) => void;
   /** 当前（或最近一个）任务在动态里从第几条开始 */
@@ -349,6 +367,22 @@ export class GroupRuntime {
       rt.emit({ type: 'turn.end', turnId, pid, ok: false, text: '', error: 'AgentCollab 被关闭了，这一步没有做完', durationMs: 0, cancelled: true });
     }
     rt.dangling.clear();
+    // A resumed task's start can reach events.jsonl before its openTask reaches meta.json.
+    // Reconstruct only a matching, unfinished recovery; never rerun it on load.
+    const journal = await rt.journal().read().catch(() => null);
+    rt.outstanding = journal !== undefined;
+    const last = rt.events.findLast(e => e.type === 'group.task');
+    if (journal && !record.state.openTask && last?.type === 'group.task' && last.state === 'start' &&
+        last.kind === 'task' && last.resumedFrom === journal.taskId && last.taskId !== journal.taskId &&
+        last.msgIds && digest(last.msgIds) === digest(journal.msgIds) &&
+        !rt.events.some(e => e.type === 'group.task' && e.taskId === last.taskId && e !== last)) {
+      try {
+        if (batchSource(rt.events, journal).evidence === journal.evidence) {
+          record.state.openTask = { taskId: last.taskId, kind: last.kind, title: last.title };
+          record.state.taskSeq++;
+        }
+      } catch { /* Without a matching source the batch remains blocked for manual inspection. */ }
+    }
     if (record.status !== 'idle' || record.state.openTask) rt.markInterrupted();
     return rt;
   }
@@ -386,17 +420,17 @@ export class GroupRuntime {
 
   /** 有任务在做 */
   get running(): boolean {
-    return Boolean(this.job);
+    return Boolean(this.job) || this.recovering;
   }
 
   /** 有任务在做或者汇报员在汇报（这时不能删它用到的 agent） */
   get busy(): boolean {
-    return Boolean(this.job) || this.reportBusy;
+    return this.running || this.reportBusy;
   }
 
   usesAgent(id: AgentId): boolean {
     const c = this.config;
-    return c.members.some((m) => m.agent === id) || c.reporter?.agent === id || c.planner?.agent === id || c.supervisor?.agent === id;
+    return (!!c.reviewerId && this.host.staff.get(c.reviewerId)?.agent === id) || c.members.some((m) => m.agent === id) || c.reporter?.agent === id || c.planner?.agent === id || c.supervisor?.agent === id;
   }
 
   get blueprint(): GroupBlueprint | undefined {
@@ -435,7 +469,7 @@ export class GroupRuntime {
 
   /** 这个员工在不在这个项目组里 */
   usesEmployee(id: string): boolean {
-    return this.config.members.some((m) => m.employeeId === id);
+    return this.config.reviewerId === id || this.config.members.some((m) => m.employeeId === id);
   }
 
   seenOf(pid: string): number {
@@ -533,12 +567,15 @@ export class GroupRuntime {
       this.timer ??= setTimeout(() => this.flush(), this.host.flushMs);
       return;
     }
+    if (body.type === 'ask' && body.planApproval && (this.job?.byAutomation || this.job?.byCeo || this.job?.cfg.style !== 'pipeline')) {
+      body = { ...body, planApproval: undefined };
+    }
     this.buffer.push(body);
     this.flush();
     if (body.type === 'ask') {
       this.setStatus('waiting');
       this.notice('ask', body.question);
-    } else if (body.type === 'answer' && this.waiters.size <= 1) this.setStatus('running');
+    } else if (body.type === 'answer' && this.waiters.size === 0) this.setStatus('running');
   }
 
   private flush(): void {
@@ -746,6 +783,7 @@ export class GroupRuntime {
    */
   send(text: string, mentions: string[] = [], style?: GroupStyle | null, from?: MessageSource, extra: SendExtra = {}): string {
     if (this.disposed) throw new Error('这个项目组已经被删除了');
+    if (this.closing || this.recovering || this.outstanding || this.job?.resumed) throw new Error('请先在桌面核对未处理的分派断点，或等待恢复结束');
     const t = String(text ?? '').trim();
     if (!t) throw new Error('消息是空的');
     if (t.length > MAX_MESSAGE) throw new Error(`消息太长了（最多 ${MAX_MESSAGE} 个字）`);
@@ -874,7 +912,7 @@ export class GroupRuntime {
     this.startJob(first.mentions.length ? 'direct' : 'task', batch);
   }
 
-  private startJob(kind: 'task' | 'direct', msgs: PendingMsg[]): void {
+  private startJob(kind: 'task' | 'direct', msgs: PendingMsg[], resume?: Batch): void {
     const c = this.config;
     const seq = ++this.record.state.taskSeq;
     const taskId = newId('task');
@@ -883,6 +921,8 @@ export class GroupRuntime {
     const byAutomation = msgs.some((m) => m.from?.kind === 'automation');
     const cwd = kind === 'task' ? msgs[0].cwd : undefined;
     const job: Job = {
+      msgIds: msgs.map(m => m.msgId),
+      ...(resume ? { batch: resume, resumed: true, identity: resume.data.identity } : {}),
       taskId,
       kind,
       title,
@@ -904,9 +944,10 @@ export class GroupRuntime {
       kind,
       title,
       ...(kind === 'task' ? { style: asked ?? c.style } : {}),
-      msgIds: msgs.map((m) => m.msgId),
+      msgIds: job.msgIds,
+      ...(resume ? { resumedFrom: resume.data.taskId } : {}),
     });
-    if (kind === 'task') this.startReportInterval();
+    if (kind === 'task' && !resume) this.startReportInterval();
     job.done = this.executeJob(job, msgs, `k${seq}.`);
   }
 
@@ -915,7 +956,27 @@ export class GroupRuntime {
     let error: string | undefined;
     try {
       const signal = job.controller.signal;
-      if (job.kind === 'direct') {
+      if (job.resumed && job.batch) {
+        job.cfg = this.taskConfig({style: 'auto'});
+        const {data} = job.batch;
+        const pending = data.assignments.filter(a => a.state === 'pending');
+        const participants = this.groupParticipants(false).filter(p => pending.some(a => a.pid === p.id));
+        if (participants.length !== pending.length || await workspace(job.cfg.cwd) !== data.tree) throw new Error('恢复时项目已变化');
+        const task = msgs.map(messageForAgents).join('\n\n');
+        const ctx = await this.context({ taskId: job.taskId, mode: 'group', task, participants, prefix, shared: false, signal, job, options: {failover:false} });
+        this.emit({type:'note',level:'info',text:'人工确认恢复第 ' + data.step + ' 步，仅执行尚未开始的分派。'});
+        // Recovery deliberately does not call the coordinator, re-use old sessions or run additional phases.
+        for (const a of pending) {
+          const p = ctx.participants.find(p => p.id === a.pid)!;
+          const result = await this.recordTurn(a.pid, () => ctx.ask(p,
+            '你正在恢复中断的分派。只执行以下未开始的一项，不要重做其他成员的工作。\n' + a.instruction +
+            '\n\n原任务背景（不是新的分派）：\n' + task,
+            {title:'恢复分派', fixedIdentity:true, resume:false}));
+          ctx.throwIfCancelled();
+          if (!result.ok) throw new Error('恢复的回合未完成，剩余分派已暂停');
+        }
+        ctx.result('分派恢复结束', '仅执行了已确认的待执行项；原任务仍需要人工核对和验收。');
+      } else if (job.kind === 'direct') {
         const participants = this.groupParticipants(false).filter((p) => msgs[0].mentions.includes(p.id));
         await this.checkAgents(participants);
         const ctx = await this.context({ taskId: job.taskId, mode: 'group', task: messageForAgents(msgs[0]), participants, prefix, shared: true, signal, job });
@@ -928,9 +989,21 @@ export class GroupRuntime {
         // 定时巡检的任务在它自己的文件夹（worktree）里做
         if (job.cwd) job.cfg = { ...job.cfg, cwd: job.cwd };
         const c = job.cfg;
+        const start = this.events.length;
+        const reviewer = c.reviewerId ? this.reviewer() : undefined;
+        if (reviewer) job.reviewerKey = this.reviewerIdentity(reviewer);
+        const base = reviewer ? await captureReview(c.cwd) : null;
         if (c.style === 'auto') {
+          if (c.checkpoint && !job.byAutomation && !job.byCeo && !job.cwd) {
+            job.identity = this.batchIdentity();
+            await workspace(c.cwd);
+          }
           const participants = this.groupParticipants(true);
-          await this.checkAgents([...participants, ...this.oversightParticipants()]);
+          const required = c.smartScheduling ? participants.filter(p => p.id === COORDINATOR_PID) : participants;
+          await this.checkAgents([...required, ...this.oversightParticipants()]);
+          if (c.smartScheduling && !this.schedulingCandidates().some(m => m.id === c.coordinator && usable(m))) {
+            throw new Error('智能调度：负责人当前不可用，请核对登录、安装与额度');
+          }
           const task = msgs.map(messageForAgents).join('\n\n');
           const ctx = await this.context({ taskId: job.taskId, mode: 'group', task, participants, prefix, shared: !job.cwd, signal, job });
           await this.memory(ctx, job, msgs);
@@ -957,6 +1030,22 @@ export class GroupRuntime {
           job.ov = await this.oversight(ctx, msgs);
           await runWithOversight(ctx, job.ov, () => MODE_RUNNERS[style](ctx));
         }
+        if (reviewer) {
+          try {
+            const p = this.reviewer();
+            const unavailable = await this.host.checkAgents([p.agent]);
+            if (unavailable.length || this.host.limited?.(p.agent) || this.reviewerIdentity(p) !== job.reviewerKey) throw new Error();
+            const ctx = await this.context({ taskId:job.taskId, mode:'group', task:msgs.map(messageForAgents).join('\n\n'),
+              participants:[p], prefix:prefix+'review.', shared:false, signal, job, options:{failover:false} });
+            job.review = await reviewTask(ctx, base, this.events.slice(start));
+          } catch (err) {
+            if (signal.aborted || err instanceof CancelledError) throw new CancelledError();
+            job.review = {verdict:'unknown', summary:'身份、可用性或审查环境无法确认。'};
+          }
+          if (signal.aborted) throw new CancelledError();
+          const label = {approved:'通过',needs_changes:'需修改',unknown:'待核对'}[job.review.verdict];
+          this.emit({type:'note',level:job.review.verdict === 'approved' ? 'info' : 'warn',text:'独立审查 · ' +label+'：'+job.review.summary});
+        }
       }
     } catch (e) {
       if (e instanceof CancelledError || job.controller.signal.aborted) {
@@ -969,8 +1058,20 @@ export class GroupRuntime {
         error = redactText(errorMessage(e), this.secrets);
       }
     }
+    if (job.batch) {
+      const {log,data} = job.batch;
+      if (state === 'interrupted' || state === 'failed') this.outstanding = true;
+      else {
+        try { await log.close(data); }
+        catch { state = 'failed'; error = '无法关闭分派断点，需人工核对'; this.outstanding = true; }
+      }
+      if (this.outstanding) {
+        this.pending = [];
+        this.emit({type:'note',level:'warn',text:'本批次已暂停。请在桌面核对断点；队列中的其他消息未执行。'});
+      }
+    }
     // 员工各自总结这次学到的（被停止、被中断的不总结；总结时被停止，任务照样算做完了）
-    if (job.growth && (state === 'done' || state === 'failed') && !this.disposed && !this.closing) {
+    if (!this.outstanding && job.growth && (state === 'done' || state === 'failed') && !this.disposed && !this.closing) {
       try {
         await job.growth.learn();
       } catch (e) {
@@ -1116,7 +1217,9 @@ export class GroupRuntime {
     this.replyWaiter = undefined;
     this.turns.clear();
     // 有监工验收过才有结论（被停止、失败的任务不算）
-    const accepted = state === 'done' ? job.ov?.accepted : undefined;
+    const accepted = state !== 'done' ? undefined : job.resumed ? false : job.review
+      ? job.review.verdict === 'approved' && job.ov?.accepted !== false && (!job.ov?.supervised || job.ov.accepted === true)
+      : job.ov?.accepted;
     this.emit({
       type: 'group.task',
       taskId: job.taskId,
@@ -1125,10 +1228,12 @@ export class GroupRuntime {
       title: job.title,
       ...(error ? { error } : {}),
       ...(accepted !== undefined ? { accepted } : {}),
+      ...(job.review ? {review:job.review} : {}),
+      ...(job.resumed ? {resumedFrom:job.batch?.data.taskId} : {}),
     });
     this.job = undefined;
     delete this.record.state.openTask;
-    if (job.kind === 'task' && !this.disposed) {
+    if (job.kind === 'task' && !this.disposed && !job.resumed) {
       // 汇报员做最后的汇报（成功时它的汇报就是「任务完成」的通知）；没有汇报员时直接通知
       if (state === 'done' || state === 'failed') {
         this.finalState = state === 'done' && accepted !== false ? 'done' : 'failed';
@@ -1137,7 +1242,8 @@ export class GroupRuntime {
       // 验收没通过的已经由监工提醒过了（alert）；CEO 交下来的任务由 CEO 告诉你结果
       if (job.byCeo) {
         /* CEO 会汇报 */
-      } else if (state === 'done' && accepted !== false && !this.config.reporter) this.notice('done', job.title);
+      } else if (state === 'done' && job.review && accepted === false) this.notice('alert', '独立审查或监工验收未通过，请核对任务结果');
+      else if (state === 'done' && accepted !== false && !this.config.reporter) this.notice('done', job.title);
       else if (state === 'failed') this.notice('failed', error ?? job.title);
     }
     if (this.pending.length) this.startNext();
@@ -1147,6 +1253,7 @@ export class GroupRuntime {
 
   /** 停止正在做的事；排队的消息也不再处理 */
   cancel(): void {
+    if (this.recovering && !this.job) this.recoveryCancelled = true;
     const job = this.job;
     const dropped = this.pending.length;
     this.pending = [];
@@ -1181,10 +1288,24 @@ export class GroupRuntime {
     job.controller.abort();
   }
 
+  answerApproval(task: string, ask: string, choice: string): void {
+    const job = this.job;
+    const e = this.events.findLast(e => e.type === 'ask');
+    if (!job || job.taskId !== task || job.cfg.style !== 'pipeline' || job.controller.signal.aborted ||
+        job.byAutomation || job.byCeo || this.closing || this.disposed || !this.waiters.has(ask) ||
+        e?.type !== 'ask' || e.askId !== ask || !isPlanDecision(e) || !['approve','cancel'].includes(choice)) {
+      throw new Error('审批已失效或必须在本机决定');
+    }
+    this.answer(ask, choice);
+  }
+
   /** 回答预设流程里需要你决定的问题 */
   answer(askId: string, choice: string, note?: string): void {
     const w = this.waiters.get(askId);
     if (!w) throw new Error(this.job ? '这个问题已经回答过了' : '这个任务已经结束了');
+    const ask = this.events.findLast(e => e.type === 'ask' && e.askId === askId);
+    if (ask?.type !== 'ask' || !ask.options.some(o => o.id === choice)) throw new Error('无效的审批选项');
+    this.waiters.delete(askId);
     const n = typeof note === 'string' ? note.trim() || undefined : undefined;
     this.emit({ type: 'answer', askId, choice: String(choice), note: n });
     w({ choice: String(choice), note: n });
@@ -1224,6 +1345,189 @@ export class GroupRuntime {
   }
 
   /** 自主协同和直接对话：成员（分工写在 role 里）；自主协同再加上做安排的负责人（主持） */
+  private reviewer(): ParticipantConfig {
+    const e = this.cfg.reviewerId && this.host.staff.get(this.cfg.reviewerId);
+    if (!e || this.config.members.some(m => m.employeeId === e.id) || !['claude','codex','mock'].includes(e.agent) || !this.host.knownAgent(e.agent)) {
+      throw new Error('独立审查员必须是支持只读审查的组外员工');
+    }
+    return { id:'independent-review', role:'独立审查员', label:e.name, agent:e.agent, permission:'read',
+      model:e.model || this.host.settings().agents[e.agent]?.model?.trim() || undefined };
+  }
+
+  private reviewerIdentity(p: ParticipantConfig) {
+    return digest([this.cfg.reviewerId, p, this.host.accounts?.current(p.agent)?.id]);
+  }
+
+  private journal() { return new BatchJournal(this.host.store.dir, this.id, this.config.cwd); }
+
+  private batchIdentity() {
+    const cfg = this.taskConfig({style:'auto'});
+    const settings = this.host.settings();
+    const policy = this.host.policies?.(this.id);
+    const people = [...cfg.members.map(m => m.employeeId), cfg.reviewerId].map(id => {
+      const e = id ? this.host.staff.get(id) : undefined;
+      return e && [e.id, e.agent, e.name, e.model, e.title, e.focus];
+    });
+    const agents = cfg.members.map(m => m.agent);
+    if (cfg.reviewerId) agents.push(this.reviewer().agent);
+    return digest([this.config, cfg, people, policy?.guardrail, policy?.projectKind, agents.map(id => [id,
+      this.host.accounts?.current(id)?.id, settings.agents[id], settings.customAgents.find(d => d.id === id)])]);
+  }
+
+  async beginBatch(step: number, assignments: Assignment[], parallel: boolean) {
+    const job = this.job;
+    if (!job?.identity) return;
+    if (this.batchIdentity() !== job.identity || job.batch) throw new Error('分派身份已变化或已有待处理断点');
+    const log = this.journal();
+    if (await log.read()) throw new Error('已有待处理断点');
+    const data: Journal = {version:1, groupId:this.id, taskId:job.taskId, msgIds:job.msgIds, identity:job.identity,
+      tree:'', step, parallel, revision:'', evidence:'', assignments:assignments.map(({pid,instruction}) => ({pid,instruction:redactText(instruction,this.secrets),state:'pending'}))};
+    await this.save();
+    const source = batchSource(await this.host.store.readEvents(this.id), data);
+    data.evidence = source.evidence;
+    await log.save(data, () => {});
+    job.batch = {data,log};
+  }
+
+  async recordTurn<T extends {ok:boolean}>(pid: string, work: () => Promise<T>): Promise<T> {
+    const job = this.job;
+    if (!job?.batch) return work();
+    const {data, log} = job.batch;
+    const item = data.assignments.find(a => a.pid === pid);
+    if (!item) throw new Error('该成员没有待执行分派');
+    if (job.controller.signal.aborted) throw new CancelledError();
+    await log.save(data, () => {
+      // Queued writes can outlive cancellation. Leave unstarted work pending without poisoning the close queue.
+      if (job.controller.signal.aborted) return;
+      if (item.state !== 'pending' || data.identity !== this.batchIdentity()) throw new Error('分派已执行或成员身份变化');
+      item.state = 'uncertain';
+    }, false);
+    if (job.controller.signal.aborted) throw new CancelledError();
+    const result = await work();
+    if (job.controller.signal.aborted) throw new CancelledError();
+    if (!result.ok) throw new Error('成员回合未完成，分派已暂停，请核对断点');
+    await log.save(data, () => { item.state = 'done'; });
+    return result;
+  }
+
+  async endBatch() {
+    const job = this.job;
+    if (!job?.batch) return;
+    await job.batch.log.close(job.batch.data);
+    job.batch = undefined;
+  }
+
+  async recovery(command: RecoveryCommand, budget: () => Promise<void>): Promise<RecoveryView | null> {
+    if (this.running || this.disposed || this.closing || this.pending.length) {
+      if (command.action === 'inspect') return null;
+      throw new Error('请等项目组空闲后重新核对');
+    }
+    this.recovering = true;
+    this.recoveryCancelled = false;
+    const checkActive = () => {
+      if (this.recoveryCancelled || this.closing || this.disposed) throw new Error('已取消恢复，断点保留');
+    };
+    try {
+      const log = this.journal();
+      let data: Journal | undefined;
+      try {
+        data = await log.read();
+      } catch (err) {
+        this.outstanding = true;
+        if (!(err instanceof DamagedJournal)) throw new Error('断点无法读取或路径不安全，请在本机检查文件');
+        if (command.action === 'inspect') {
+          this.damaged = err;
+          return { damaged: true, revision: err.revision, taskId: '', step: 0, assignments: [], blocked: '文件格式或校验不正确' };
+        }
+        const prior = this.damaged;
+        if (command.action !== 'discard' || !command.confirmed || !prior || command.revision !== prior.revision ||
+            prior.fingerprint !== err.fingerprint) throw new Error('断点损坏或已变化，请重新核对');
+        checkActive();
+        await log.quarantine(prior);
+        this.damaged = undefined;
+        this.outstanding = false;
+        return null;
+      }
+      this.damaged = undefined;
+      this.outstanding = !!data;
+      if (!data) {
+        if (command.action !== 'inspect') throw new Error('断点已失效');
+        return null;
+      }
+      if (command.action !== 'inspect' && (command.confirmed !== true || data.revision !== command.revision)) throw new Error('断点已更新，请重新核对');
+      if (command.action === 'discard') {
+        await log.close(data);
+        this.outstanding = false;
+        return null;
+      }
+      const names = this.names();
+      let messages: PendingMsg[] = [];
+      let blocked = '';
+      try {
+        if (!this.config.checkpoint || this.batchIdentity() !== data.identity) throw new Error();
+        const source = batchSource(this.events, data);
+        if (source.evidence !== data.evidence) throw new Error();
+        messages = source.messages;
+        const latest = this.events.findLast(e => e.type === 'group.task');
+        if (latest?.type !== 'group.task' || (latest.taskId !== data.taskId && latest.resumedFrom !== data.taskId &&
+            !this.events.some(e => e.type === 'group.task' && e.taskId === latest.taskId && e.resumedFrom === data.taskId)) ||
+            !['failed','interrupted'].includes(latest.state)) throw new Error();
+        const lastMessage = this.events.findLast(e => e.type === 'group.message');
+        if (lastMessage?.type !== 'group.message' || lastMessage.msgId !== data.msgIds.at(-1)) throw new Error();
+        for (const m of messages) {
+          if ((await this.host.rulesFor?.(this.config.cwd, m.text) ?? '') !== (m.context ?? '')) throw new Error();
+        }
+        if (await workspace(this.config.cwd) !== data.tree) blocked = '项目目录、Git 状态或工作区内容已变化';
+      } catch { blocked = '任务记录、工作区、规则或成员身份无法确认'; }
+      if (command.action === 'inspect') return preview(data,names,blocked || undefined);
+      if (command.action !== 'resume' || blocked) throw new Error(blocked || '无效的断点操作');
+      const uncertain = data.assignments.filter(a => a.state === 'uncertain');
+      const pending = data.assignments.filter(a => a.state === 'pending');
+      if (!pending.length || !Array.isArray(command.skipUncertain) || command.skipUncertain.length !== uncertain.length ||
+          !uncertain.every(a => command.skipUncertain.includes(a.pid))) throw new Error('请逐项核对并确认跳过全部不确定的分派');
+      checkActive();
+      await budget();
+      checkActive();
+      const agents = pending.map(a => this.config.members.find(m => m.id === a.pid)?.agent);
+      if (agents.some(id => !id) || (await this.host.checkAgents(agents as AgentId[])).length || agents.some(id => id && this.host.limited?.(id))) {
+        throw new Error('待执行成员不可用，请核对安装、登录和额度');
+      }
+      checkActive();
+      if (digest(await log.read() ?? null) !== digest(data) || this.batchIdentity() !== data.identity) throw new Error('断点或环境已变化');
+      await log.save(data, () => {
+        checkActive();
+        for (const a of uncertain) a.state = 'skipped';
+      }, false);
+      checkActive();
+      this.outstanding = false;
+      this.startJob('task',messages,{log,data});
+      return null;
+    } finally { this.recovering = false; }
+  }
+
+  private schedulingCandidates() {
+    const settings = this.host.settings();
+    const statuses = this.host.statuses();
+    const price = costs(this.events);
+    return this.cfg.members.map(m => {
+      const model = m.model?.trim() || settings.agents[m.agent]?.model?.trim() || undefined;
+      const def = settings.customAgents?.find(d => d.id === m.agent);
+      return {
+        ...roleCandidate(m, m.employeeId ? this.host.staff.get(m.employeeId) : undefined), model,
+        status: statuses.find(s => s.id === m.agent), cost: price({ agent: m.agent, model }),
+        pinned: def?.kind === 'acp' && def.env?.CAGE_PINNED_MEMBER === '1', limited: !!this.host.limited?.(m.agent),
+      };
+    });
+  }
+
+  route(assignments: Assignment[], task: string) {
+    if (!this.cfg.smartScheduling) return assignments;
+    const routed = schedule(assignments, this.schedulingCandidates(), task);
+    const names = this.names();
+    this.emit({ type: 'note', level: 'info', text: '智能调度：' + routed.map(a => names[a.pid] + '（' + a.reason + '）').join('；') });
+    return routed;
+  }
+
   private groupParticipants(withCoordinator: boolean): ParticipantConfig[] {
     const c = this.cfg;
     const names = this.names();
@@ -1429,7 +1733,7 @@ export class GroupRuntime {
       worktreeBase: this.host.worktreeBase(),
       waitAnswer: (askId) => this.waitAnswer(askId, o.signal),
       idPrefix: o.prefix,
-      ...(o.shared ? { sessions: this.sessions, groupId: this.id } : {}),
+      ...(o.shared ? { sessions: this.sessions, groupId: this.id } : o.job?.resumed ? { groupId: this.id } : {}),
       ...(o.job && this.host.policies ? { turnHooks: this.turnHooks(o.job) } : {}),
     });
   }
@@ -1442,6 +1746,8 @@ export class GroupRuntime {
       before: async (ctx, t) => {
         const pol = this.host.policies?.(this.id);
         await this.budgetGate(ctx, job, pol);
+        if (job.identity && job.identity !== this.batchIdentity()) throw new Error('任务身份或策略已变化，停止执行');
+        if (job.reviewerKey && t.pid === 'independent-review' && this.reviewerIdentity(this.reviewer()) !== job.reviewerKey) throw new Error('审查员身份变化');
         if (t.permission === 'read' || !pol?.guardrail || job.guardBroken) return;
         const g = this.guardFor(job, t.cwd, pol);
         // 没人在这个文件夹里做事：重新记基线（之前你自己改的不算这一步的）
@@ -1512,7 +1818,7 @@ export class GroupRuntime {
     try {
       return await ctx.askUser(question, options, o);
     } finally {
-      if (this.job && !this.disposed) this.setStatus('running');
+      if (this.job && !this.disposed && !this.waiters.size) this.setStatus('running');
     }
   }
 
@@ -1774,7 +2080,7 @@ export class GroupRuntime {
   // ---------------- 设置、删除、退出 ----------------
 
   async updateConfig(config: GroupConfig): Promise<void> {
-    if (this.job) throw new Error('项目组里有任务在做，等它做完或者先停止，再改设置');
+    if (this.running) throw new Error('项目组里有任务在做，等它做完或者先停止，再改设置');
     this.record = { ...this.record, config };
     this.record = { ...this.record, ...this.summaryFields(), updatedAt: Date.now() };
     this.reportFailures = 0;
@@ -1795,7 +2101,14 @@ export class GroupRuntime {
   /** 上次关掉时还在做的任务：标记为「已中断」 */
   markInterrupted(): void {
     const open = this.record.state.openTask;
-    if (open) this.emit({ type: 'group.task', taskId: open.taskId, state: 'interrupted', kind: open.kind, title: open.title, error: 'AgentCollab 在任务进行中被关闭了' });
+    if (open) {
+      const last = this.events.findLast(e => e.type === 'group.task');
+      // A terminal event can also reach disk before the corresponding idle meta.
+      if (!last || (last.type === 'group.task' && last.taskId === open.taskId && last.state === 'start')) {
+        this.emit({ type: 'group.task', taskId: open.taskId, state: 'interrupted', kind: open.kind, title: open.title,
+          ...(last?.resumedFrom ? { resumedFrom: last.resumedFrom } : {}), error: 'AgentCollab 在任务进行中被关闭了' });
+      }
+    }
     delete this.record.state.openTask;
     this.record = { ...this.record, status: 'idle', queued: 0, updatedAt: Date.now() };
     void this.save();

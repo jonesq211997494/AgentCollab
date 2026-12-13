@@ -40,7 +40,7 @@ const help = [
   '`/groups` 项目组列表 · `/bind 序号|名称|ID` 绑定当前会话（也可用 `/use`） · `/unbind` 解除绑定',
   '`/sync` 同步项目组 · `/history [条数]` 回放历史 · 绑定时加 `--no-history` 可跳过回放',
   '`/status` 查看项目组、待决事项和 Claude Cage 状态',
-  '`/answer 序号|选项ID|选项名 [补充说明]` 回答提问，也可以直接回复数字',
+  '请在本机回答提问；审批专用模式仅接受对应通知中的一次性编号',
   '`/stop` 停止任务 · `/report` 请求汇报 · `/help` 查看帮助',
   '直接发消息即可交给项目组，使用 @成员 可指定回复的人。',
 ].join('\n');
@@ -60,14 +60,12 @@ function roster(names: Record<string, string>, reporter: boolean) {
   return labels.map(n => `@${n}`).join('、') || '暂无成员';
 }
 
+import { readDiagnostics } from '../cage/diagnostics';
+
 function cageInfo(c: CageNodeStatus) {
-  const lines = [`Claude Cage：${c.connected ? '在线' : '离线'} · ${c.mountActive ? `已挂载 (${c.mode})` : '未挂载'}`];
-  lines.push(`席位：${!c.seat ? '未知' : c.seat.anyBusy ? `占用中 ${c.seat.holder}`.trim() : '空闲'}`);
-  const quota = c.quota;
-  const limits = [quota?.fiveHourPercent !== undefined && `5h ${quota.fiveHourPercent}%`,
-    quota?.sevenDayPercent !== undefined && `7d ${quota.sevenDayPercent}%`].filter(Boolean);
-  if (limits.length) lines.push(`官方额度：${limits.join(' · ')}`);
-  return lines.join('\n');
+  const ro = c.sourceVersion === 'v1' ? readDiagnostics(c.readOnly, Date.now()) : undefined;
+  return 'Claude Cage：只读 · 挂载 ' + ({mounted:'已挂载', unmounted:'未挂载', unknown:'未知'}[ro?.mount.state ?? 'unknown']) +
+    ' · 席位 ' + ({idle:'空闲', busy:'占用中', unknown:'未知'}[ro?.seat.state ?? 'unknown']);
 }
 
 function matchAnswer(input: string, options: { id: string; label: string }[]) {

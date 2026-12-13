@@ -3,7 +3,9 @@ import type {
   AttachmentUpload,
   AutomationJob,
   AutomationJobInput,
-  AutomationReviewStatus,
+  AutomationPreview,
+  ReviewSnapshot,
+  ReviewAction,
   AutomationRunRecord,
   BudgetStatus,
   CageNodeStatus,
@@ -96,8 +98,9 @@ export const wbUpdateAutomation = (id: string, patch: Partial<AutomationJobInput
 export const wbDeleteAutomation = (id: string) => invoke<void>('wbDeleteAutomation', id);
 export const wbRunAutomationNow = (id: string) => invoke<AutomationRunRecord>('wbRunAutomationNow', id);
 export const wbListAutomationRuns = (limit?: number) => invoke<AutomationRunRecord[]>('wbListAutomationRuns', limit);
-export const wbDecideAutomationRun = (runId: string, decision: Extract<AutomationReviewStatus, 'merged' | 'discarded'>) =>
-  invoke<AutomationRunRecord>('wbDecideAutomationRun', runId, decision);
+export const wbPreviewAutomationRun = (runId: string) => invoke<AutomationPreview>('wbPreviewAutomationRun', runId);
+export const wbDecideAutomationRun = (runId: string, decision: ReviewAction, expected: ReviewSnapshot) =>
+  invoke<AutomationRunRecord>('wbDecideAutomationRun', runId, decision, expected);
 export const wbGetRemoteStatus = () => invoke<RemoteServerStatus>('wbGetRemoteStatus');
 export const wbStartRemote = (override?: Partial<RemoteServerConfig>) => invoke<RemoteServerStatus>('wbStartRemote', override);
 export const wbStopRemote = () => invoke<RemoteServerStatus>('wbStopRemote');

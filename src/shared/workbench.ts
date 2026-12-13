@@ -236,7 +236,55 @@ export interface CageSeatInfo {
   holder: string;
 }
 
+export type CageReadOnlyAccountState = 'logged-in' | 'logged-out' | 'unknown';
+export type CageReadOnlySeatState = 'idle' | 'busy' | 'unknown';
+export type CageReadOnlyAuthorizationState = 'matched' | 'mismatch' | 'none' | 'unknown';
+export type CageReadOnlyMountMode = 'vps' | 'vmware' | 'unknown';
+export type CageReadOnlyMountState = 'mounted' | 'unmounted' | 'unknown';
+export type CageReadOnlyComputeState = 'ready' | 'busy' | 'disabled' | 'unavailable' | 'unknown';
+
+/** Cage 1.2 的白名单只读诊断快照；时间戳均为 Unix 毫秒，未通过时效校验的分组为未知。 */
+export interface CageReadOnlyCheck {
+  checkedAt: number | null;
+  expiresAt: number | null;
+}
+
+export interface CageReadOnlyAccount extends CageReadOnlyCheck {
+  state: CageReadOnlyAccountState;
+}
+
+export interface CageReadOnlySeat extends CageReadOnlyCheck {
+  state: CageReadOnlySeatState;
+}
+
+export interface CageReadOnlyAuthorization extends CageReadOnlyCheck {
+  state: CageReadOnlyAuthorizationState;
+  projectCount: number | null;
+}
+
+export interface CageReadOnlyMount extends CageReadOnlyCheck {
+  mode: CageReadOnlyMountMode;
+  state: CageReadOnlyMountState;
+}
+
+export interface CageReadOnlyCompute extends CageReadOnlyCheck {
+  state: CageReadOnlyComputeState;
+  runningCount: number | null;
+}
+
+export interface CageReadOnlySnapshot {
+  schema: 1;
+  account: CageReadOnlyAccount;
+  seat: CageReadOnlySeat;
+  authorization: CageReadOnlyAuthorization;
+  mount: CageReadOnlyMount;
+  compute: CageReadOnlyCompute;
+}
+
 export interface CageNodeStatus {
+  readOnly?: CageReadOnlySnapshot;
+  sourceVersion?: 'v1' | 'legacy' | 'unsupported';
+  /** 本地项目登记只用于提示；不是双端授权。 */
   available: boolean;
   connected: boolean;
   mode: 'ro' | 'rw' | 'unknown';
@@ -247,6 +295,7 @@ export interface CageNodeStatus {
   checkedAt: number;
   /** 本机自动发现的 cage-acp.mjs 路径（用于一键添加 Cage-Claude） */
   acpScriptPath?: string;
+  acpEndpoint?: 'current' | 'changed' | 'invalid' | 'missing';
   /** 启动命令（node 或已发现的 node.exe 路径） */
   acpCommand?: string;
   /** 若 AgentCollab 已添加 Cage-Claude，返回对应的自定义 Agent ID */
@@ -339,7 +388,28 @@ export type AutomationJobInput = Omit<AutomationJob, 'id' | 'createdAt' | 'lastR
  */
 export type AutomationReviewStatus = 'pending_review' | 'merged' | 'discarded' | 'running' | 'done' | 'failed';
 
+export type ReviewAction = 'merged' | 'discarded' | 'cleanup';
+
+export interface ReviewSnapshot {
+  head: string;
+  targetHead?: string;
+}
+
+export interface AutomationPreview extends ReviewSnapshot {
+  jobName: string;
+  status: AutomationReviewStatus;
+  base: string;
+  targetBranch?: string;
+  legacy: boolean;
+  stat: string;
+  patch: string;
+  truncated: boolean;
+  blocked?: string;
+  mergeBlocked?: string;
+}
+
 export interface AutomationRunRecord {
+  cleanupWarning?: string;
   id: string;
   jobId: string;
   jobName: string;
@@ -478,6 +548,7 @@ export interface WeComBotConfig {
   autoPushCatalog?: boolean;
   /** 允许下指令的企业微信 UserID 白名单（空数组表示不限制） */
   allowedUserIds: string[];
+  approvalChatIds?: string[];
   /** 单条推送最大字符数，超出自动分段发送（默认 3500） */
   maxMsgChars: number;
   /** 企业微信自建应用同步建群与历史回放配置 */
@@ -508,6 +579,7 @@ export interface WeComBotStatus {
   pushTaskStatus: boolean;
   autoPushCatalog: boolean;
   allowedUserIds: string[];
+  approvalChatIds?: string[];
   maxMsgChars: number;
   appSync: WeComAppSyncStatus;
   lastError?: string;

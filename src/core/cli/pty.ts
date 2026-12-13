@@ -2,6 +2,7 @@
 // 随时能把屏幕（连同颜色和往上翻的内容）序列化下来：界面中途打开时先显示它，关掉程序时存到磁盘，下次打开还能看到。
 // 做法参考 orca（github.com/stablyai/orca）的终端：node-pty + @xterm/headless + @xterm/addon-serialize。
 import type { IPty } from 'node-pty';
+import crossSpawn from 'cross-spawn';
 import * as serializeNs from '@xterm/addon-serialize';
 import * as headlessNs from '@xterm/headless';
 
@@ -112,7 +113,25 @@ export class TermSession {
     env.TERM = 'xterm-256color';
     env.COLORTERM = 'truecolor';
     if (!env.LANG && !env.LC_ALL && process.platform !== 'win32') env.LANG = 'C.UTF-8';
-    const p = pty.spawn(o.command, o.args, { name: 'xterm-256color', cols, rows, cwd: o.cwd, env });
+    // ConPTY 不能直接启动 npm 的 .cmd 垫片。沿用 cross-spawn 对批处理参数的转义，
+    // 已转义的 cmd 命令行按原样交给 node-pty，不能再由它套一轮引号。
+    let command = o.command;
+    let args: string | string[] = o.args;
+    if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(command)) {
+      const { _parse } = crossSpawn as typeof crossSpawn & {
+        _parse(command: string, args: string[], options: object): { command: string; args: string[]; options: { windowsVerbatimArguments?: boolean } };
+      };
+      if (!_parse) throw new Error('当前版本的 cross-spawn 不支持 Windows 批处理命令');
+      const parsed = _parse(command, args, { env, cwd: o.cwd });
+      if (!parsed.options.windowsVerbatimArguments) throw new Error('无法准备 Windows 批处理命令');
+      command = parsed.command;
+      args = parsed.args.join(' ');
+    }
+    // 使用 node-pty 自带的 ConPTY。关闭时由它释放控制台，不再另起进程附加到正在退出的控制台。
+    const p = pty.spawn(command, args, {
+      name: 'xterm-256color', cols, rows, cwd: o.cwd, env,
+      ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
+    });
     const term = new headless.Terminal({ cols, rows, scrollback: SCROLLBACK, allowProposedApi: true });
     const ser = new serialize.SerializeAddon();
     term.loadAddon(ser as never);

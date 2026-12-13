@@ -5,6 +5,7 @@
 // AgentCollab 不提供文件和终端能力（fs、terminal 都声明为不支持），agent 用自己的工具干活；
 // 它要动手前发来的许可请求，由 AgentCollab 按参与者的权限决定放行还是拒绝。
 import spawn from 'cross-spawn';
+import { detectCageStatus, isCageAcp } from '../cage/status';
 import type { ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -662,8 +663,27 @@ interface ToolState {
 
 // ---------------- 执行一次调用 ----------------
 
+async function cageEndpointError(def: CustomAgentDef, settings: AgentSettings) {
+  const s = await detectCageStatus({customAgents:[def]});
+  if (s.acpEndpoint === 'changed' || s.acpEndpoint === 'invalid' || s.acpEndpoint === 'missing' ||
+      !s.acpScriptPath || commandFor(def,settings) !== def.command || settings.extraArgs?.trim()) {
+    return 'Cage ACP 路径已变更或不可验证，请在 Agent 管理中核对当前版本的启动命令和脚本。';
+  }
+}
+
+export function cageAuthHint(value: unknown, now: number): boolean | null {
+  const {ok, loggedIn, checkedAt} = obj(value);
+  return ok === true && typeof loggedIn === 'boolean' && typeof checkedAt === 'number' && Number.isSafeInteger(checkedAt) &&
+    checkedAt > 0 && checkedAt <= now && now - checkedAt < 10_000 ? loggedIn : null;
+}
+
 export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<AgentRunResult> {
   if (o.signal.aborted) return { ok: false, text: '', cancelled: true, error: '已取消' };
+  if (isCageAcp(def)) {
+    const error = await cageEndpointError(def,o.settings);
+    if (error) return {ok:false,text:'',error};
+    if (o.signal.aborted) return {ok:false,text:'',cancelled:true,error:'已取消'};
+  }
   const env = { ...o.env, ...(def.env ?? {}) };
   const scope = o.pinnedMember ? { _meta: { 'cage/group': o.pinnedMember.groupId, 'cage/member': o.pinnedMember.memberId } } : {};
   const command = commandFor(def, o.settings);
@@ -859,6 +879,11 @@ export async function runAcp(def: CustomAgentDef, o: AgentRunOptions): Promise<A
 
 /** 启动一次，握手并试着新建会话：能看出版本、登录方式和是否已登录 */
 export async function detectAcp(def: CustomAgentDef, baseEnv: NodeJS.ProcessEnv, settings: AgentSettings): Promise<AgentStatus> {
+  if (isCageAcp(def)) {
+    const issue = await cageEndpointError(def,settings);
+    const installed = !issue && !!which(commandFor(def,settings),baseEnv);
+    return {id:def.id, installed, broken:!installed, loggedIn:null, detail:issue ?? (installed ? '仅核对本地 ACP 路径' : '未找到本地 Node')};
+  }
   const env = { ...baseEnv, ...(def.env ?? {}) };
   const command = commandFor(def, settings);
   const resolved = which(command, env);
@@ -884,25 +909,9 @@ export async function detectAcp(def: CustomAgentDef, baseEnv: NodeJS.ProcessEnv,
     if (init.protocolVersion !== ACP_PROTOCOL_VERSION) {
       return { ...base, broken: true, installed: false, detail: `协议版本不兼容：它用的是 ACP v${String(init.protocolVersion)}，AgentCollab 支持 v${ACP_PROTOCOL_VERSION}` };
     }
-    const cageAuth = obj(obj(init._meta).cageAuth);
-    if (typeof cageAuth.loggedIn === 'boolean') {
-      const accName = str(cageAuth.activeName) || str(cageAuth.activeId) || '默认主号';
-      const sub = str(cageAuth.subscriptionType)?.toUpperCase();
-      const email = str(cageAuth.email);
-      const shared = cageAuth.sharedHistory === true ? ' · 上下文全局共享' : '';
-      if (cageAuth.loggedIn) {
-        const metaPart = [sub, email].filter(Boolean).join(' · ');
-        return {
-          ...base,
-          loggedIn: true,
-          detail: `云端 Cage 已登录 · ${accName}${metaPart ? ` (${metaPart})` : ''}${shared}`,
-        };
-      }
-      return {
-        ...base,
-        loggedIn: false,
-        detail: `云端 Cage Claude CLI 尚未登录（当前账号：${accName}）· 请在 Claude Cage 左侧「Claude 账号」完成登录`,
-      };
+    if ('cageAuth' in obj(init._meta)) {
+      const loggedIn = cageAuthHint(obj(init._meta).cageAuth, Date.now());
+      return { id:def.id, installed:true, loggedIn, detail:'仅为初始化时的登录观察，请在 Cage 核对' };
     }
     try {
       await conn.request('session/new', { cwd: dir, mcpServers: [] }, 45_000);

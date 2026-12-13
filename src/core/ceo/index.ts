@@ -177,7 +177,11 @@ const TEAM_STATE_WORD: Record<'done' | 'failed' | 'cancelled' | 'interrupted' | 
   waiting: 'is waiting for the user to reply in the team',
 };
 
+import { CeoBoard, progress, type BoardCommand, type BoardItem } from '../../shared/ceoBoard';
+
 export class CeoRuntime {
+  private board = new CeoBoard();
+  private currentItems: BoardItem[] = [];
   record: CeoRecord;
   readonly events: CeoEvent[] = [];
   /** CEO 的对话记录（给 CEO 看的） */
@@ -245,6 +249,8 @@ export class CeoRuntime {
       delete record.state.openTurn;
       void rt.save();
     }
+    rt.currentItems = [...rt.board.items.values()].filter(item => item.request);
+    rt.finishItems('上次安排已中断，请先核对项目组进展');
     return rt;
   }
 
@@ -274,6 +280,7 @@ export class CeoRuntime {
       queued: this.queuedCount(),
       pending: r.state.proposals.length,
       delegated: r.state.delegations.length,
+      board: [...this.board.items.values()].map(item => structuredClone(item)),
       tasks: r.state.delegations.map((d) => ({ groupId: d.groupId, group: d.group, title: d.title, started: Boolean(d.taskId), ts: d.ts })),
       updatedAt: r.updatedAt,
       ...(r.preview ? { preview: r.preview } : {}),
@@ -357,6 +364,7 @@ export class CeoRuntime {
 
   /** 把事件记进 CEO 的对话记录（重放历史时 live 为 false：不更新预览） */
   private observe(e: CeoEvent, live: boolean): void {
+    this.board.observe(e);
     const name = this.record.config?.name ?? 'CEO';
     switch (e.type) {
       case 'ceo.config':
@@ -444,14 +452,73 @@ export class CeoRuntime {
   }
 
   /** 你对 CEO 说话：CEO 空着就马上处理；正在处理别的事时排队，处理完接着看。返回这条消息的编号 */
-  send(text: string): string {
+  updateBoard(command: BoardCommand): void {
+    if (!this.record.config || this.closing || this.disposed) throw new Error('CEO 暂不可用');
+    const clean = (text: string) => {
+      const value = text.trim();
+      if (!value || value.length > 1000) throw new Error('每条事项请输入 1 至 1000 字');
+      return value;
+    };
+    let items: BoardItem[];
+    let mode: 'draft' | 'plan' | 'run' = 'draft';
+    if (command.op === 'add') {
+      mode = command.mode;
+      const lines = command.text.split(/\r?\n/).filter(line => line.trim());
+      if (!lines.length || lines.length > 20 || command.text.length > 12000 || !['draft', 'plan', 'run'].includes(mode)) throw new Error('一次提交 1 至 20 条，合计最多 12000 字');
+      items = lines.map(line => ({ id: newId('item'), title: clean(line), tasks: [], updated: Date.now() }));
+    } else {
+      const original = this.board.items.get(command.id);
+      if (!original) throw new Error('事项不存在');
+      const item = structuredClone(original);
+      const { active, status } = progress(item);
+      if (active && command.op !== 'pin') throw new Error('事项正在处理');
+      switch (command.op) {
+        case 'archive': item.archived = true; break;
+        case 'restore': item.archived = false; break;
+        case 'pin': item.pinned = !item.pinned; break;
+        case 'accept':
+          if (status !== '待验收') throw new Error('子任务尚未全部完成');
+          item.accepted = true;
+          break;
+        case 'edit': case 'run': case 'plan':
+          if (item.archived || item.tasks.length) throw new Error('不能重复提交已分派事项');
+          if (command.op === 'edit') { item.title = clean(command.text); delete item.note; }
+          else mode = command.op;
+          break;
+        default: throw new Error('无效操作');
+      }
+      items = [item];
+    }
+    if (mode !== 'draft' && (this.pass || this.queuedCount())) throw new Error('CEO 正在处理其他消息，请先存为待办');
+    this.emit({ type: 'ceo.board', items });
+    if (mode !== 'draft') {
+      const instruction = mode === 'plan' ? '仅提供分工计划，等待我确认，不执行任何动作。' : '请按事项拆分任务并分派。每个 assign 必须带对应的 itemId，不要重复派单。';
+      this.send(`${instruction}\n${items.map(item => `[itemId=${item.id}] ${item.title}`).join('\n')}`, items.map(item => item.id), mode === 'plan');
+    }
+    this.touch();
+  }
+
+  private finishItems(note: string): void {
+    if (!this.currentItems.length) return;
+    const items = this.currentItems.map(entry => {
+      const item = structuredClone(this.board.items.get(entry.id)!);
+      delete item.request;
+      delete item.planning;
+      item.note = note || '尚未派单，请查看 CEO 对话';
+      return item;
+    });
+    this.currentItems = [];
+    this.emit({ type: 'ceo.board', items });
+  }
+
+  send(text: string, boardIds?: string[], planOnly?: boolean): string {
     if (this.disposed) throw new Error('CEO 已经下班了');
     if (!this.record.config) throw new Error('还没有任命 CEO');
     const t = String(text ?? '').trim();
     if (!t) throw new Error('消息是空的');
     if (t.length > CEO_LIMITS.message) throw new Error(`消息太长了（最多 ${CEO_LIMITS.message} 个字）`);
     const msgId = newId('msg');
-    this.emit({ type: 'ceo.message', msgId, text: t });
+    this.emit({ type: 'ceo.message', msgId, text: t, ...(boardIds ? { boardIds, planOnly } : {}) });
     this.autoPasses = 0;
     this.kick();
     return msgId;
@@ -611,6 +678,7 @@ export class CeoRuntime {
   }
 
   private async runPass(pass: Pass, trigger: CeoTrigger, title: string): Promise<void> {
+    this.currentItems = [...this.board.items.values()].filter(item => item.request);
     this.record.state.openTurn = { turnKey: pass.turnKey, title, trigger };
     this.emit({ type: 'ceo.turn', turnKey: pass.turnKey, state: 'start', trigger, title });
     this.touch();
@@ -626,6 +694,10 @@ export class CeoRuntime {
       }
     }
     if (this.pass !== pass) return;
+    if (this.currentItems.length) {
+      const reply = this.events.at(-1);
+      this.finishItems(error || (reply?.type === 'ceo.reply' ? reply.text.slice(0, 1800) : '请查看 CEO 对话，核对派单情况'));
+    }
     delete this.record.state.openTurn;
     this.emit({
       type: 'ceo.turn',
@@ -728,6 +800,10 @@ export class CeoRuntime {
       }
       if (d.skipped.length) {
         this.emit({ type: 'note', level: 'warn', text: `CEO 有 ${d.skipped.length} 件事没写清楚，没有做：${d.skipped.join('；')}` });
+      }
+      if (this.currentItems.some(item => item.planning)) {
+        reply = d.reply || '没有返回计划，请重新规划';
+        break;
       }
       const r = await this.execute(d.actions, snap, signal);
       done.push(...r.done);
@@ -919,11 +995,14 @@ export class CeoRuntime {
         return { text: `把 ${e.name} 调出了「${team.name}」`, groupId: team.id, employeeId: e.id };
       }
       case 'assign': {
+        const item = a.itemId ? this.currentItems.find(entry => entry.id === a.itemId) : this.currentItems.length === 1 ? this.currentItems[0] : undefined;
+        if (!item && (a.itemId || this.currentItems.length)) throw new Error('assign 需要本轮事项的正确 itemId');
         const team = await this.findTeam(a.team, snap);
         const style = a.style && isGroupStyle(a.style) ? a.style : undefined;
         const { msgId, trace } = await this.host.ops.assign(team.id, a.task, style, { kind: 'ceo', name: cfg.name });
         const d: CeoDelegation = { groupId: team.id, group: team.name, msgId, title: firstLine(a.task, 60), ts: Date.now(), ...(trace.state === 'running' ? { taskId: trace.taskId } : {}) };
         this.record.state.delegations.push(d);
+        if (item) this.emit({ type: 'ceo.link', id: item.id, task: { msgId, groupId: team.id, group: team.name, title: d.title, state: d.taskId ? '执行中' : '排队中' } });
         this.touch();
         return { text: `把任务交给了「${team.name}」：${d.title}${trace.state === 'queued' ? '（组里正在做别的，排在后面）' : ''}`, groupId: team.id };
       }
@@ -1046,6 +1125,7 @@ export class CeoRuntime {
       if (t.state === 'running') {
         if (d.taskId !== t.taskId) {
           d.taskId = t.taskId;
+          this.emit({ type: 'ceo.started', msgId: d.msgId });
           this.touch();
         }
       } else if (t.state === 'ended') {

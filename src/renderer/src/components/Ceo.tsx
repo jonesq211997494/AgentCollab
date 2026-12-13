@@ -36,6 +36,7 @@ import { call, cleanError } from '../api';
 import { addedAgentIds, defaultStaffAgent, loadCeo, openAddAgent, openEmployee, openGroup, setupCeo, toast, useStore } from '../store';
 import type { Item, ProposalView, RunView } from '../timeline';
 import { AgentSelect } from './AgentSelect';
+import { BoardPanel } from './BoardPanel';
 import { GroupStatusBadge } from './GroupPage';
 import { Markdown } from './Markdown';
 import { EmployeeAvatar, employeeLine } from './Staff';
@@ -871,6 +872,7 @@ function CeoSide({ view, summary, config }: { view: RunView; summary: CeoSummary
 
   return (
     <aside className="run-side ceo-side">
+      <BoardPanel items={summary.board ?? []} running={running} />
       <div className="side-section">
         <div className="side-title">实时状态</div>
         {running && view.ceoTurn ? (

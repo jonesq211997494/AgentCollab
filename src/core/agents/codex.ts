@@ -173,9 +173,20 @@ export const codexSpec: CliSpec = {
   defaultCommand: 'codex',
   buildArgs(o, extra) {
     // 有安全护栏时「完全自主」也用 workspace-write 沙箱：只能写项目目录，不能联网（git push 推不出去）
-    const sandbox = o.permission === 'read' ? 'read-only' : o.permission === 'edit' || o.guard?.noBypass ? 'workspace-write' : 'danger-full-access';
+    const sandbox = o.independentReview || o.permission === 'read' ? 'read-only' : o.permission === 'edit' || o.guard?.noBypass ? 'workspace-write' : 'danger-full-access';
     const a = ['exec', '--json', '--skip-git-repo-check', '--cd', o.cwd, '--sandbox', sandbox, '--config', 'approval_policy="never"'];
     if (o.model) a.push('--model', o.model);
+    if (o.independentReview) {
+      // 只读沙箱本身不限制 MCP、网页搜索等外部工具；不要加载用户配置或接续旧会话。
+      a.push('--ephemeral', '--ignore-user-config');
+      for (const value of [
+        'mcp_servers={}', 'web_search="disabled"', 'notify=[]', 'project_doc_max_bytes=0',
+        'features.shell_tool=false', 'features.unified_exec=false', 'features.js_repl=false',
+        'features.multi_agent=false', 'features.apps=false', 'features.plugins=false', 'features.hooks=false',
+        'features.image_generation=false',
+      ]) a.push('--config', value);
+      return [...a, '-'];
+    }
     a.push(...extra);
     // 选项必须放在 resume 子命令之前；"-" 表示从 stdin 读取提示词
     if (o.resumeSessionId) a.push('resume', o.resumeSessionId, '-');

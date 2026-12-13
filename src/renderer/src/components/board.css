@@ -1,0 +1,22 @@
+.ceo-board { font-size: 12px; flex-shrink: 0; min-width: 0; }
+.ceo-board summary { cursor: pointer; }
+.ceo-board > summary, .board-actions, .board-line { display: flex; align-items: center; gap: 6px; }
+.ceo-board > summary { font-size: 14px; font-weight: 600; color: var(--accent); }
+.ceo-board > summary span, .board-line span { margin-left: auto; white-space: nowrap; font-size: 11px; }
+.ceo-board textarea, .ceo-board input, .ceo-board button, .board-card {
+  background: transparent; border: 1px solid var(--border); border-radius: 8px; color: inherit; font: inherit; padding: 6px 8px;
+}
+.ceo-board textarea { display: block; width: 100%; margin-top: 10px; resize: vertical; line-height: 1.6; }
+.ceo-board input, .board-line progress { flex: 1; min-width: 0; width: 0; accent-color: var(--accent); }
+.ceo-board button { cursor: pointer; padding: 4px 7px; }
+.ceo-board button:hover { border-color: var(--accent); }
+.ceo-board button:disabled { opacity: .48; cursor: default; }
+.ceo-board .board-main { background: var(--accent); color: white; }
+.board-actions { flex-wrap: wrap; margin: 8px 0; }
+.board-list { max-height: 44vh; overflow: auto; }
+.board-card { padding: 9px; margin-top: 6px; line-height: 1.6; overflow-wrap: anywhere; }
+.board-card > summary { list-style: none; }
+.board-card[open] { border-color: var(--accent); }
+.board-line span { color: var(--accent); }
+.board-line .board-warn { color: #c57914; }
+.board-note, .board-task { white-space: pre-wrap; border-top: 1px solid var(--border); margin-top: 7px; padding-top: 6px; }

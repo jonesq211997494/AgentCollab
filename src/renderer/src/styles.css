@@ -6354,6 +6354,21 @@ button.toast {
   max-height: 180px;
   overflow: auto;
 }
+.review-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 28%);
+  gap: 8px;
+  margin: 8px 0 14px;
+}
+.review-schedule { flex-wrap: wrap; }
+.auto-diff-stat.review-patch {
+  max-height: 39vh;
+  white-space: pre;
+  overflow: auto;
+  line-height: 1.6;
+  user-select: text;
+  tab-size: 4;
+}
 .auto-diff-stat {
   margin-top: 4px;
   padding: 6px 8px;

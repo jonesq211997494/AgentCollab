@@ -2,20 +2,19 @@
 import {
   AlertTriangle,
   ArrowRight,
-  Check,
   Clock,
   Crown,
   Hand,
   Inbox,
   NotebookPen,
   RefreshCw,
-  Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { InboxItem, InboxItemKind } from '../../../shared/workbench';
-import { cleanError } from '../api';
+import { bridge, cleanError } from '../api';
+import { AutomationReview } from './AutomationReview';
 import { openGroup, openSettings, setSection, toast, useStore } from '../store';
-import { wbDecideAutomationRun, wbListInbox } from '../workbenchApi';
+import { wbListInbox } from '../workbenchApi';
 import { EmptyState, Spinner, relTime, useNow } from './ui';
 
 const KIND_META: Record<InboxItemKind, { label: string; cls: string; Icon: typeof Hand }> = {
@@ -32,24 +31,36 @@ export function InboxPage() {
   const lessons = useStore((s) => s.lessons);
   const [items, setItems] = useState<InboxItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState<string>();
+  const [reviewId, setReviewId] = useState<string>();
+  const [error, setError] = useState(false);
+  const seq = useRef(0);
   const now = useNow(true, 30_000);
 
   const load = useCallback(async () => {
+    const request = ++seq.current;
     setLoading(true);
     try {
       const list = await wbListInbox();
+      if (seq.current !== request) return;
+      setError(false);
       setItems(list);
     } catch (e) {
+      if (seq.current !== request) return;
+      setError(true);
       toast(`加载待办失败：${cleanError(e)}`, 'error');
     } finally {
-      setLoading(false);
+      if (seq.current === request) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void load();
   }, [load, groups, ceo?.pending, ceo?.status, lessons?.length]);
+
+  useEffect(() => {
+    const off = bridge?.subscribe(msg => { if (msg.kind === 'automations') void load(); });
+    return () => { seq.current++; off?.(); };
+  }, [load]);
 
   const jump = (item: InboxItem) => {
     if (item.kind === 'automation_review') {
@@ -71,20 +82,6 @@ export function InboxPage() {
     openSettings('general');
   };
 
-  const decideAuto = async (item: InboxItem, decision: 'merged' | 'discarded') => {
-    if (!item.refId) return;
-    setBusyId(item.id);
-    try {
-      await wbDecideAutomationRun(item.refId, decision);
-      toast(decision === 'merged' ? '已采纳并合并巡检改动' : '已丢弃巡检改动并清理工作区', 'success');
-      await load();
-    } catch (e) {
-      toast(`操作失败：${cleanError(e)}`, 'error');
-    } finally {
-      setBusyId(undefined);
-    }
-  };
-
   const high = items.filter((i) => i.priority === 'high');
   const normal = items.filter((i) => i.priority !== 'high');
 
@@ -104,7 +101,9 @@ export function InboxPage() {
           </div>
         </header>
 
-        {!loading && items.length === 0 ? (
+        {reviewId && <AutomationReview key={reviewId} id={reviewId} close={() => setReviewId(undefined)} refresh={() => void load()} />}
+        {error && <p role="alert" className="danger">待办同步失败，请刷新后核对。</p>}
+        {!loading && !error && items.length === 0 ? (
           <div className="card">
             <EmptyState
               icon={<Inbox size={22} />}
@@ -163,7 +162,6 @@ export function InboxPage() {
                 <div className="inbox-list">
                   {normal.map((item) => {
                     const meta = KIND_META[item.kind];
-                    const busy = busyId === item.id;
                     return (
                       <div key={item.id} className="inbox-row">
                         <span className={`chip ${meta.cls}`}>
@@ -176,14 +174,7 @@ export function InboxPage() {
                         <span className="muted small">{relTime(item.ts, now)}</span>
                         <div className="row">
                           {item.kind === 'automation_review' && item.refId && (
-                            <>
-                              <button className="btn sm primary" disabled={busy} onClick={() => void decideAuto(item, 'merged')}>
-                                {busy ? <Spinner size={12} /> : <Check size={13} />} 采纳
-                              </button>
-                              <button className="btn sm" disabled={busy} onClick={() => void decideAuto(item, 'discarded')}>
-                                <Trash2 size={13} /> 丢弃
-                              </button>
-                            </>
+                            <button className="btn sm primary" disabled={error} onClick={() => setReviewId(item.refId)}>审查改动</button>
                           )}
                           <button className="btn sm" onClick={() => jump(item)}>
                             查看 <ArrowRight size={13} />

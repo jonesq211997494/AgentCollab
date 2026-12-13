@@ -1,7 +1,7 @@
 {
   "name": "agent-collab",
   "productName": "AgentCollab",
-  "version": "0.2.0",
+  "version": "1.5.0",
   "private": true,
   "description": "多 Agent 协同桌面应用：让 Claude Code、Codex CLI、Gemini CLI 按不同协作模式一起工作",
   "author": "AgentCollab",

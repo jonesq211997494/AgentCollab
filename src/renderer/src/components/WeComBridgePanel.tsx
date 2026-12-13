@@ -91,13 +91,13 @@ const SLASH_COMMANDS: { cmd: string; desc: string }[] = [
   { cmd: '/sync', desc: '同步项目组目录卡片 / 触发企微群同步' },
   { cmd: '/history [N]', desc: '回放当前项目组最近 N 条历史对话' },
   { cmd: '/status', desc: '查看当前项目组运行状态、排队消息及 Claude Cage 实时配额' },
-  { cmd: '/answer 1', desc: '回复团队等待人工决策的提问（可填选项编号或附言，如 /answer 1 按这个做）' },
+  { cmd: '/approve <token>', desc: '仅审批专用模式：先核对本机计划，再按通知回复一次性编号。' },
   { cmd: '/stop', desc: '停止当前项目组正在执行的任务并清空排队' },
   { cmd: '/report', desc: '请项目组汇报员立即生成一份最新进展汇报' },
   { cmd: '@成员名 指令', desc: '仅向指定 AI 员工发消息追问；不带 / 直接说话则派发给全组协同处理' },
 ];
 
-function parseUserIds(raw: string): string[] {
+function parseIdList(raw: string): string[] {
   return [
     ...new Set(
       raw
@@ -160,6 +160,8 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
   const [pushTaskStatus, setPushTaskStatus] = useState(true);
   const [autoPushCatalog, setAutoPushCatalog] = useState(true);
   const [allowedUserIdsText, setAllowedUserIdsText] = useState('');
+  const [approvalChatIdsText, setApprovalChatIdsText] = useState('');
+  const approvalChatIds = useMemo(() => parseIdList(approvalChatIdsText), [approvalChatIdsText]);
 
   // 自动同步 & 自建应用（方案 A）表单字段
   const [appSyncEnabled, setAppSyncEnabled] = useState(false);
@@ -224,6 +226,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
     setPushTaskStatus(Boolean(s.pushTaskStatus));
     setAutoPushCatalog(s.autoPushCatalog ?? true);
     setAllowedUserIdsText((s.allowedUserIds ?? []).join(', '));
+    setApprovalChatIdsText((s.approvalChatIds ?? []).join(', '));
     setAppSyncEnabled(a.enabled);
     setAppCorpId(a.corpId);
     setAppOwnerUserId(a.ownerUserId ?? '');
@@ -282,12 +285,12 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
   const appSyncStatus = useMemo(() => resolveAppSync(status), [status]);
 
   const hasUnsavedChanges = useMemo(() => {
-    if (!status) return Boolean(botId.trim() || secret.trim() || appCorpId.trim() || appSecret.trim());
+    if (!status) return Boolean(botId.trim() || secret.trim() || appCorpId.trim() || appSecret.trim() || approvalChatIds.length);
     const normWs = wsUrl.trim() || DEFAULT_WECOM_WS_URL;
     const savedWs = status.wsUrl || DEFAULT_WECOM_WS_URL;
-    const curUsers = parseUserIds(allowedUserIdsText).join(',');
+    const curUsers = parseIdList(allowedUserIdsText).join(',');
     const savedUsers = (status.allowedUserIds ?? []).join(',');
-    const curMembers = parseUserIds(appMemberUserIdsText).join(',');
+    const curMembers = parseIdList(appMemberUserIdsText).join(',');
     const savedMembers = appSyncStatus.memberUserIds.join(',');
     const normApiBase = appApiBaseUrl.trim() || DEFAULT_WECOM_API_BASE_URL;
     const savedApiBase = appSyncStatus.apiBaseUrl || DEFAULT_WECOM_API_BASE_URL;
@@ -304,6 +307,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
       pushTaskStatus !== Boolean(status.pushTaskStatus) ||
       autoPushCatalog !== (status.autoPushCatalog ?? true) ||
       curUsers !== savedUsers ||
+      approvalChatIds.join(',') !== (status.approvalChatIds ?? []).join(',') ||
       appSyncEnabled !== appSyncStatus.enabled ||
       appCorpId.trim() !== appSyncStatus.corpId.trim() ||
       appSecret.trim().length > 0 ||
@@ -329,6 +333,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
     pushTaskStatus,
     autoPushCatalog,
     allowedUserIdsText,
+    approvalChatIds,
     appSyncEnabled,
     appCorpId,
     appSecret,
@@ -348,7 +353,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
       enabled: appSyncEnabled,
       corpId: appCorpId.trim(),
       ownerUserId: appOwnerUserId.trim(),
-      memberUserIds: parseUserIds(appMemberUserIdsText),
+      memberUserIds: parseIdList(appMemberUserIdsText),
       autoCreateOnGroupChange: appAutoCreate,
       replayHistoryCount: parseReplayCountText(replayHistoryCountText),
       viaCageSsh: appViaCageSsh,
@@ -367,7 +372,8 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
       pushAsks,
       pushTaskStatus,
       autoPushCatalog,
-      allowedUserIds: parseUserIds(allowedUserIdsText),
+      allowedUserIds: parseIdList(allowedUserIdsText),
+      approvalChatIds,
       appSync: appPatch,
     };
     if (secret.trim()) patch.secret = secret.trim();
@@ -383,6 +389,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
     pushTaskStatus,
     autoPushCatalog,
     allowedUserIdsText,
+    approvalChatIds,
     secret,
     appSyncEnabled,
     appCorpId,
@@ -948,7 +955,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
         <div className="setting">
           <div>
             <div className="setting-name">默认路由项目组</div>
-            <div className="muted small">当企业微信会话尚未单独绑定项目组时，消息将默认路由到此处指定的项目组。</div>
+            <div className="muted small">仅普通模式下，未绑定的会话才会使用默认项目组。审批模式不使用默认路由。</div>
           </div>
           <select
             className="input select wecom-default-select"
@@ -1010,7 +1017,7 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
         <div className="setting">
           <div>
             <div className="setting-name">推送决策提问 (ask)</div>
-            <div className="muted small">团队遇到需要人工拍板的问题时第一时间推送选项，支持在微信直接回复 /answer。</div>
+            <div className="muted small">普通模式请在本机答复。审批专用模式只接受流水线计划批准或取消，暂停群同步和历史回放。</div>
           </div>
           <Toggle checked={pushAsks} onChange={setPushAsks} disabled={busy} />
         </div>
@@ -1026,18 +1033,50 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
         <div className="setting column">
           <div>
             <div className="setting-name">允许下指令的 UserID 白名单</div>
-            <div className="muted small">多个企业微信 UserID 用英文或中文逗号分隔；留空表示允许机器人可见范围内的所有人下达指令。</div>
+            <div className="muted small">多个企业微信 UserID 用中英文逗号分隔。普通模式下留空表示不限制发送人；审批模式下必须明确列出审批人。</div>
           </div>
           <div className="row">
             <ShieldCheck size={15} className="muted" />
             <input
               className="input grow mono"
-              placeholder="留空表示不限制；如 zhangsan, lisi"
+              placeholder="如 zhangsan, lisi"
               value={allowedUserIdsText}
               onChange={(e) => setAllowedUserIdsText(e.target.value)}
               disabled={busy}
             />
           </div>
+        </div>
+        <div className="setting column">
+          <div>
+            <label className="setting-name" htmlFor="wecom-approval-chat-ids">审批会话 ChatID（可选）</label>
+            <div className="muted small">
+              留空并保存即关闭审批模式。填写一个或多个 ChatID 并保存后，机器人将全局切换为仅审批模式，普通指令和消息派发停用。
+            </div>
+            <div className="muted small">
+              请先填写上方的发送人白名单，并在下方「已发现的企业微信会话 & 群绑定」中为每个审批会话单独绑定项目组。默认路由不能替代绑定。
+            </div>
+          </div>
+          <div className="row">
+            <MessageSquare size={15} className="muted" />
+            <input
+              id="wecom-approval-chat-ids"
+              className="input grow mono"
+              placeholder="多个 ChatID 用中英文逗号分隔，留空关闭"
+              value={approvalChatIdsText}
+              onChange={(e) => setApprovalChatIdsText(e.target.value)}
+              disabled={busy}
+            />
+          </div>
+          <div className="muted small">
+            仅向指定会话发送审批通知，只含基本信息，不含计划正文。白名单内的审批人须在 5 分钟内在原会话回复{' '}
+            <code>/approve &lt;token&gt;</code> 批准流水线计划，或 <code>/cancel &lt;token&gt;</code> 取消。请将 &lt;token&gt; 替换为通知中的令牌。
+          </div>
+          {approvalChatIds.length > 0 && !parseIdList(allowedUserIdsText).length && (
+            <div className="banner info small" role="status">请先填写审批人的企业微信 UserID 白名单。</div>
+          )}
+          {status && approvalChatIds.some((id) => !status.chatBindings?.[id]) && (
+            <div className="banner info small" role="status">部分审批会话尚未绑定项目组，请在下方检查 ChatID 和绑定关系。</div>
+          )}
         </div>
       </section>
 
@@ -1646,7 +1685,10 @@ export function WeComBridgePanel({ refreshSignal }: { refreshSignal?: number }) 
             </div>
 
             <div>
-              <div className="option-label">微信 / 企业微信常用指令</div>
+              <div className="option-label">微信 / 企业微信常用指令（普通模式）</div>
+              <div className="muted small">
+                仅审批模式下，下表指令停用。请在收到通知的会话中于 5 分钟内发送 <code>/approve &lt;token&gt;</code> 批准流水线计划，或 <code>/cancel &lt;token&gt;</code> 取消。
+              </div>
               <table className="wecom-cmd-table">
                 <thead>
                   <tr>

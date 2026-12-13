@@ -364,6 +364,50 @@ describe('CEO：把活交给项目组', () => {
   });
 });
 
+describe('CEO 事项清单', () => {
+  it('待办不派单，仅规划忽略执行动作，并保留回复', async () => {
+    const svc = track(createService(tempDir('ac-data-'), { codex: scripted([
+      { reply: '先检查再修改', actions: [{ type: 'assign', team: 'T1', task: '不应执行' }] },
+    ]) }));
+    await svc.setupCeo({ name: 'CEO', agent: 'codex' } as never);
+    await svc.updateCeoBoard({ op: 'add', mode: 'draft', text: '检查\n\n修改' });
+    const saved = await svc.getCeo();
+    expect(saved.summary.board).toHaveLength(2);
+    expect(ceoOf(saved.events, 'ceo.message')).toHaveLength(0);
+    const id = saved.summary.board![0].id;
+    await svc.updateCeoBoard({ op: 'plan', id });
+    const result = await settled(svc, 1);
+    expect(ceoOf(result.events, 'ceo.action')).toHaveLength(0);
+    expect(result.summary.board![0]).toMatchObject({ note: '先检查再修改', tasks: [] });
+    await svc.updateCeoBoard({ op: 'archive', id });
+    await expect(svc.updateCeoBoard({ op: 'run', id })).rejects.toThrow();
+  });
+
+  it('同一事项多次分派，跟踪排队和取消，禁止重复执行和错误验收', async () => {
+    const dir = tempDir('ac-ceo-proj-');
+    const svc = track(createService(tempDir('ac-data-'), {
+      codex: scripted([{ reply: '已分工', actions: [
+        { type: 'create_team', name: '前端组', folder: dir, members: ['E1'] },
+        { type: 'assign', team: '前端组', task: '分析' },
+        { type: 'assign', team: '前端组', task: '修改' },
+      ] }]), gemini: hanging('gemini'),
+    }));
+    await svc.createEmployee({ name: '小王', agent: 'gemini' });
+    await svc.setupCeo({ name: 'CEO', agent: 'codex' } as never);
+    await svc.updateCeoBoard({ op: 'add', mode: 'run', text: `在 ${dir} 修改界面` });
+    await settled(svc, 1);
+    const item = await until(async () => {
+      const entry = (await svc.getCeo()).summary.board![0];
+      return entry.tasks[0]?.state === '执行中' ? entry : undefined;
+    }, '清单开始执行');
+    expect(item.tasks[1].state).toBe('排队中');
+    await expect(svc.updateCeoBoard({ op: 'run', id: item.id })).rejects.toThrow();
+    await svc.cancelGroupTask(item.tasks[0].groupId);
+    await until(async () => (await svc.getCeo()).summary.board![0].tasks.every(task => task.state === '已取消'), '清单取消');
+    await expect(svc.updateCeoBoard({ op: 'accept', id: item.id })).rejects.toThrow();
+  });
+});
+
 describe('CEO：处理事情时改设置', () => {
   it('CEO 正在想：不能换 agent 或模型，别的设置可以改', async () => {
     const svc = track(createService(tempDir('ac-data-'), { codex: hanging('codex') }));

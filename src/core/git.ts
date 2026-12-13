@@ -165,7 +165,9 @@ export async function conflictedFiles(cwd: string): Promise<string[]> {
 /** 合并分支。asUser：你决定合并的（比如采纳定时巡检的结果），用你自己的 git 身份 */
 export async function mergeBranch(cwd: string, branch: string, message: string, opts: { asUser?: boolean } = {}): Promise<{ ok: boolean; conflicts: string[]; output: string }> {
   const ident = opts.asUser ? await userIdentArgs(cwd) : IDENT;
-  const r = await git(cwd, [...ident, 'merge', '--no-ff', '--no-edit', '-m', message, branch]);
+  // 人工审查的合并不能覆盖原工作区里同名的忽略文件，也不要隐式暂存用户修改。
+  const protections = opts.asUser ? ['--no-overwrite-ignore', '--no-autostash', '--no-squash', '--commit'] : [];
+  const r = await git(cwd, [...ident, 'merge', '--no-ff', '--no-edit', ...protections, '-m', message, branch]);
   if (r.code === 0) return { ok: true, conflicts: [], output: r.stdout.trim() };
   return { ok: false, conflicts: await conflictedFiles(cwd), output: `${r.stdout}\n${r.stderr}`.trim() };
 }

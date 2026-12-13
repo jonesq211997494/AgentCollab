@@ -6,6 +6,7 @@ import { agentMeta, isNativeAgent } from '../../shared/agents';
 import { MODE_MAP } from '../../shared/modes';
 import type {
   AgentId,
+  AgentSettings,
   AgentStatus,
   AskOption,
   ModeId,
@@ -72,6 +73,8 @@ export interface AccountHooks {
 }
 
 export interface AskOptions {
+  /** Do not retry a failed turn under a different account, agent or fresh session. */
+  fixedIdentity?: boolean;
   title: string;
   cwd?: string;
   /** 本次调用需要的权限，会被限制在参与者配置的权限之内 */
@@ -139,6 +142,23 @@ export interface RunDeps {
   turnHooks?: TurnHooks;
 }
 
+const REVIEW_PID = 'independent-review';
+// 驱动的用量对象可能附带原始响应；字段名和数值都要检查，不透传扩展字段。
+const reviewMetrics = [
+  'inputTokens', 'outputTokens', 'totalTokens', 'reasoningTokens', 'cachedInputTokens', 'cachedTokens',
+  'cacheReadTokens', 'cacheWriteTokens', 'cacheCreationTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
+  'costUsd',
+];
+function reviewUsage(usage?: Usage): Usage | undefined {
+  if (!usage) return undefined;
+  const metrics: Record<string, number> = {};
+  for (const key of reviewMetrics) {
+    const value: unknown = Object.getOwnPropertyDescriptor(usage, key)?.value;
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) metrics[key] = value;
+  }
+  return Object.keys(metrics).length ? metrics : undefined;
+}
+
 const PERM_RANK: Record<PermissionLevel, number> = { read: 0, edit: 1, full: 2 };
 const capPermission = (want: PermissionLevel, max: PermissionLevel): PermissionLevel =>
   PERM_RANK[want] <= PERM_RANK[max] ? want : max;
@@ -152,6 +172,8 @@ export class RunContext {
   readonly participants: Participant[];
   readonly worktrees: Worktree[] = [];
   private readonly sessions: Map<string, string>;
+  /** 同一次独立评审（包括补发 JSON）不能悄悄换人、换模型或换账号。 */
+  private reviewIdentity?: { agent: AgentId; model?: string; accountId?: string };
   private readonly idPrefix: string;
   private turnSeq = 0;
   private askSeq = 0;
@@ -209,6 +231,12 @@ export class RunContext {
 
   get signal(): AbortSignal {
     return this.d.signal;
+  }
+
+  /** 检查待发送或发布的文本会不会被当前脱敏规则改写，不向调用方暴露规则或密钥。 */
+  needsRedaction(text: string): boolean {
+    const redact = this.d.redact;
+    return redact ? redact(text) !== text : false;
   }
 
   /** 任务：你写的要求，有规划师时后面跟着它写的 spec */
@@ -341,6 +369,17 @@ export class RunContext {
   // ---- 调用 agent ----
   async ask(p: Participant, prompt: string, o: AskOptions): Promise<TurnResult> {
     this.throwIfCancelled();
+    // 唯一入口按编号收紧，包括 extra() 和 askJson() 的补发；不能由调用方关闭或让其他成员继承。
+    if (p.id === REVIEW_PID) {
+      if (!['claude', 'codex', 'mock'].includes(p.agent) || p.activeAgent !== p.agent) {
+        return {
+          ok: false, error: '独立评审仅支持指定的 Claude、Codex 或 mock，不能替换身份。',
+          participant: p, agent: p.agent, text: '', fullText: '', durationMs: 0,
+        };
+      }
+      const review: AskOptions = { title: o.title, fullPrompt: o.fullPrompt, fixedIdentity: true, resume: false, failover: false };
+      return this.runTurn(p, p.agent, prompt, review, o.cwd ?? this.cwd, 'read');
+    }
     if (this.guidance && !this.extras.has(p.id)) {
       const g = `\n\n---\n## Note from the supervisor (keep your work aligned with it)\n${this.guidance}\n(Keep following the response format requested above, if any.)`;
       prompt += g;
@@ -349,7 +388,7 @@ export class RunContext {
     const cwd = o.cwd ?? this.cwd;
     const permission = capPermission(o.permission ?? p.permission, p.permission);
     let first = await this.runTurn(p, p.activeAgent, prompt, o, cwd, permission);
-    if (this.pinned(p.activeAgent)) return first; // Do not replay this job under another agent or account.
+    if (o.fixedIdentity || this.pinned(p.activeAgent)) return first; // Do not replay this job under another agent or account.
     // 账号的额度用完了：换个账号（自动换，或者问你），或者等额度恢复，然后这一步重来
     for (let n = 0; !first.ok && first.limit?.accountId && this.d.accounts && n < 6; n++) {
       const decision = await this.d.accounts.onLimit(first.agent, first.limit.accountId, first.limit, {
@@ -404,15 +443,20 @@ export class RunContext {
     replacing?: AgentId,
   ): Promise<TurnResult> {
     const turnId = `${this.idPrefix}t${++this.turnSeq}`;
+    const review = p.id === REVIEW_PID;
     const sessionKey = `${p.id}|${agent}|${cwd}`;
     let resumeId = o.resume ? this.sessions.get(sessionKey) : undefined;
+    let identityError: string | undefined;
     // 换过账号：会话记录跟到现在的账号里（Claude Code 复制过去，较早的工具输出精简掉）；
     // 接不上就开新会话，发这一步的完整说明，再附上原来会话里做过的操作（结果不带，需要时重新读取）
     let handoff = '';
-    const pinned = this.pinned(agent);
+    const pinned = !review && this.pinned(agent);
     if (resumeId && this.d.accounts && !pinned) {
-      const prep = await this.d.accounts.prepareResume(agent, resumeId, cwd, 'actions').catch((): CarryResult => ({ resume: true }));
-      if (!prep.resume) {
+      const prep = await this.d.accounts.prepareResume(agent, resumeId, cwd, 'actions').catch((): CarryResult => ({ resume: !o.fixedIdentity }));
+      if (o.fixedIdentity && (!prep.resume || prep.from !== undefined || prep.to !== undefined || prep.stats || prep.handoff)) {
+        // 固定身份时不能带到另一个账号，也不能删掉原会话、改发完整提示词。
+        identityError = '固定身份无法在原账号续接会话，已停止本次调用。';
+      } else if (!prep.resume) {
         this.sessions.delete(sessionKey);
         resumeId = undefined;
         handoff = prep.handoff?.text ?? '';
@@ -425,20 +469,21 @@ export class RunContext {
     let actualPrompt = resumeId ? prompt : (o.fullPrompt ?? prompt);
     if (handoff) actualPrompt += `\n\n${handoff}`;
     // 错误记忆：新开的会话每次都带上；续接的会话在这个任务里只发一次
-    const lessons = this.lessonsFor(p, agent);
+    const lessons = review ? '' : this.lessonsFor(p, agent);
     if (lessons && (!resumeId || !this.lessonsSent.has(sessionKey))) actualPrompt += lessons;
     if (lessons) this.lessonsSent.add(sessionKey);
     // 员工自己的经验：和错误记忆一样，每个会话在这个任务里只带一次
-    const knowhow = this.extras.has(p.id) ? '' : (this.knowhow.get(p.id) ?? '');
+    const knowhow = review || this.extras.has(p.id) ? '' : (this.knowhow.get(p.id) ?? '');
     if (knowhow && (!resumeId || !this.knowhowSent.has(sessionKey))) actualPrompt += knowhow;
     if (knowhow) this.knowhowSent.add(sessionKey);
-    const agentSettings = this.d.settings.agents[agent] ?? {};
+    const agentSettings: AgentSettings = review ? {} : (this.d.settings.agents[agent] ?? {});
     const model = (agent === p.agent ? p.model : undefined) || agentSettings.model?.trim() || undefined;
     // 护栏：预算用完了先问你；记下改动的基线；这一步的限制和说明
     const hooks = this.d.turnHooks;
-    const info: TurnInfo = { pid: p.id, name: p.name, agent, title: o.title, cwd, permission };
+    const title = review ? '独立评审' : o.title;
+    const info: TurnInfo = { pid: p.id, name: review ? title : p.name, agent, title, cwd, permission };
     if (hooks?.before) await hooks.before(this, info);
-    const limits = hooks?.limits?.(info);
+    const limits = review ? undefined : hooks?.limits?.(info);
     if (limits?.note && (!resumeId || !this.guardSent.has(sessionKey))) actualPrompt += limits.note;
     if (limits?.note) this.guardSent.add(sessionKey);
     // 这一步用的账号和它的环境（一起取，免得对不上）
@@ -451,20 +496,28 @@ export class RunContext {
       agent,
       agentName: this.agentName(agent),
       model,
-      title: o.title,
-      prompt: actualPrompt,
+      title,
+      prompt: review ? '' : actualPrompt,
       cwd,
       permission,
       replacing,
-      ...(account?.multi ? { account: account.name } : {}),
+      ...(!review && account?.multi ? { account: account.name } : {}),
     });
 
     const started = Date.now();
     let r: AgentRunResult;
     try {
+      if (identityError) throw new Error(identityError);
       const driver = this.d.drivers[agent];
       if (!driver) throw new Error(`找不到 ${this.agentName(agent)}（可能已经被删除）`);
+      if (review) {
+        const identity = this.reviewIdentity ??= { agent, model, accountId: account?.id };
+        if (driver.id !== agent || identity.agent !== agent || identity.model !== model || identity.accountId !== account?.id) {
+          throw new Error('独立评审身份已更改，已停止本次调用。');
+        }
+      }
       r = await driver.run({
+        ...(review ? { independentReview: true } : {}),
         prompt: actualPrompt,
         cwd,
         permission,
@@ -473,7 +526,11 @@ export class RunContext {
         ...(pinned && this.d.groupId ? { pinnedMember: { groupId: this.d.groupId, memberId: p.id } } : {}),
         signal: this.d.signal,
         timeoutMs: Math.max(1, this.d.settings.turnTimeoutMin) * 60_000,
-        onEvent: (event) => this.emit({ type: 'turn.event', turnId, pid: p.id, event }),
+        onEvent: (event) => {
+          // 独立评审的流事件可能包含原始材料、工具参数或未校验的结论。
+          if (review) return;
+          this.emit({ type: 'turn.event', turnId, pid: p.id, event });
+        },
         settings: agentSettings,
         env: extraEnv && Object.keys(extraEnv).length ? { ...this.d.env, ...extraEnv } : this.d.env,
         allowCommands: o.allowCommands,
@@ -481,6 +538,10 @@ export class RunContext {
       });
     } catch (e) {
       r = { ok: false, text: '', error: errorMessage(e) };
+    }
+    if (review) r = { ...r, sessionId: undefined };
+    else if (o.fixedIdentity && resumeId && r.sessionId && r.sessionId !== resumeId) {
+      r = { ok: false, text: '', error: '固定身份续接时返回了另一个会话。', usage: r.usage, cancelled: r.cancelled };
     }
     const redact = this.d.redact;
     if (redact) {
@@ -494,18 +555,26 @@ export class RunContext {
     const durationMs = Date.now() - started;
     if (r.sessionId) this.sessions.set(sessionKey, r.sessionId);
     const limit = !r.ok && r.limit ? { ...r.limit, ...(account ? { accountId: account.id } : {}) } : undefined;
+    // 只收窄事件，不改写交给 reviewTask 校验的回复。最终结论由项目组发布。
     this.emit({
       type: 'turn.end',
       turnId,
       pid: p.id,
-      ok: r.ok,
-      text: r.text ?? '',
-      error: r.error,
-      usage: r.usage,
       durationMs,
-      sessionId: r.sessionId,
-      cancelled: r.cancelled,
-      ...(limit ? { limit } : {}),
+      ...(review ? {
+        ok: r.ok === true,
+        cancelled: r.cancelled === true,
+        text: '',
+        usage: reviewUsage(r.usage),
+      } : {
+        ok: r.ok,
+        cancelled: r.cancelled,
+        text: r.text ?? '',
+        error: r.error,
+        usage: r.usage,
+        sessionId: r.sessionId,
+        ...(limit ? { limit } : {}),
+      }),
     });
     const stopped = Boolean(r.cancelled || this.d.signal.aborted);
     if (hooks?.after) {
@@ -534,7 +603,7 @@ export class RunContext {
     }
 
     // 续接会话失败（会话过期、CLI 不支持等）时，丢掉会话重新发送完整上下文
-    if (!r.ok && resumeId && !pinned) {
+    if (!r.ok && resumeId && !pinned && !o.fixedIdentity) {
       this.sessions.delete(sessionKey);
       this.note(`${p.name} 续接会话失败，改为重新发送完整上下文。`, 'warn');
       return this.runTurn(p, agent, o.fullPrompt ?? prompt, { ...o, resume: false }, cwd, permission, replacing);
@@ -585,11 +654,11 @@ export class RunContext {
   async askUser(
     question: string,
     options: AskOption[],
-    o: { detail?: string; allowNote?: boolean } = {},
+    o: { detail?: string; allowNote?: boolean; planApproval?: true } = {},
   ): Promise<{ choice: string; note?: string }> {
     this.throwIfCancelled();
     const askId = `${this.idPrefix}a${++this.askSeq}`;
-    this.emit({ type: 'ask', askId, question, detail: o.detail, options, allowNote: o.allowNote });
+    this.emit({ type: 'ask', askId, question, detail: o.detail, options, allowNote: o.allowNote, ...(o.planApproval ? { planApproval: true } : {}) });
     return this.d.waitAnswer(askId);
   }
 

@@ -104,7 +104,7 @@ describe('定时巡检', () => {
     const inbox = await svc.wbListInbox();
     expect(inbox.some((i) => i.kind === 'automation_review' && i.refId === run.id)).toBe(true);
 
-    const discarded = await svc.wbDecideAutomationRun(run.id, 'discarded');
+    const discarded = await svc.wbDecideAutomationRun(run.id, 'discarded', await svc.wbPreviewAutomationRun(run.id));
     expect(discarded.status).toBe('discarded');
     expect(existsSync(run.worktreePath!)).toBe(false);
     expect(mockFiles(repo)).toEqual([]);
@@ -125,7 +125,7 @@ describe('定时巡检', () => {
     });
     const run = await finished(svc, (await svc.wbRunAutomationNow(job.id)).id);
     expect(run.status).toBe('pending_review');
-    expect((await svc.wbDecideAutomationRun(run.id, 'merged')).status).toBe('merged');
+    expect((await svc.wbDecideAutomationRun(run.id, 'merged', await svc.wbPreviewAutomationRun(run.id))).status).toBe('merged');
     expect(mockFiles(repo).length).toBeGreaterThan(0);
     expect(existsSync(run.worktreePath!)).toBe(false);
   }, 90_000);

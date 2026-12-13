@@ -11,7 +11,10 @@ import { DEFAULT_WS_URL, eventTypeOf, isRateLimitError, parseCallback, parseFram
   updateCardFrame, WeComApiError, welcomeFrame, type Callback, type WeComFrame, type WeComTemplateCard } from './protocol';
 import { ChatRateLimiter, WECOM_CHAT_LIMITS, type RateWindow } from './rate-limit';
 
+import { PlanApprovals } from './approvals';
+
 interface BridgeHost extends CommandHost {
+  answerApproval?(group: string, task: string, ask: string, choice: string): Promise<void>;
   subscribePush(fn: (msg: PushMessage) => void): () => void;
   onStatusChange(status: WeComBotStatus): void;
 }
@@ -81,11 +84,25 @@ function normalize(old: Config, patch: WeComBotConfigPatch): Config {
   for (const [id, group] of Object.entries(patch.chatBindings ?? old.chatBindings)) {
     if (id.trim() && typeof group === 'string' && group.trim()) c.chatBindings[id.trim()] = group.trim();
   }
+  const chats = patch.approvalChatIds ?? old.approvalChatIds ?? [];
+  if (!Array.isArray(chats) || chats.some(id => typeof id !== 'string' || !id.trim())) throw new Error('请输入审批会话 ID 列表');
+  c.approvalChatIds = [...new Set(chats.map(id => id.trim()))];
+  if (c.approvalChatIds.length && (!c.allowedUserIds.length || c.approvalChatIds.some(id => !c.chatBindings[id]))) {
+    throw new Error('远程审批需要明确的用户白名单，且每个审批会话都必须绑定项目组');
+  }
   return c;
 }
 
 type Pending = { finish(error?: Error): void };
 type Echo = { groupId: string; text: string; until: number };
+type Active = () => boolean;
+type CommandRoute = { config: Config; bound?: string; ws: WebSocket };
+class StaleDelivery extends Error {
+  constructor() { super('企业微信配置、连接或会话绑定已更改'); }
+}
+function check(active: Active) {
+  if (!active()) throw new StaleDelivery();
+}
 
 export class WeComBridge {
   private config = normalize(defaults(), {});
@@ -98,6 +115,7 @@ export class WeComBridge {
   private readonly file: string;
   private readonly timing: Timings;
   private socket?: WebSocket;
+  private connectionEpoch = 0;
   private running = false;
   private authenticated = false;
   private connectedAt?: number;
@@ -110,11 +128,12 @@ export class WeComBridge {
   private heartbeat?: NodeJS.Timeout;
   private reconnect?: NodeJS.Timeout;
   private unsubscribe?: () => void;
+  private readonly approvals = new PlanApprovals();
   private pending = new Map<string, Pending>();
   private seen = new Set<string>();
   private echoes: Echo[] = [];
   private outbound = Promise.resolve();
-  private commands = new Map<string, Promise<void>>();
+  private commands = new Map<string, { work: Promise<void>; route: CommandRoute }>();
   // Per-chat send order. Waiting for one chat's rate limit never holds up another chat.
   private lanes = new Map<string, Promise<void>>();
   private laneDepth = new Map<string, number>();
@@ -157,6 +176,11 @@ export class WeComBridge {
     writeFileSync(this.file + '.tmp', JSON.stringify({ config, knownChats, syncedGroups: this.syncedGroups,
       lastSyncAt: this.lastSyncAt, lastSyncError: this.lastSyncError }), { mode: 0o600 });
     renameSync(this.file + '.tmp', this.file);
+    if (config !== this.config) {
+      this.approvals.clear();
+      // Release throttled work for the old configuration. Every sender rechecks after waiting.
+      for (const wake of [...this.waiters]) wake();
+    }
     this.config = config;
     this.chats = knownChats;
   }
@@ -212,12 +236,44 @@ export class WeComBridge {
   }
 
   bindChat(chatId: string, groupId: string | null): WeComBotStatus {
+    this.bind(chatId, groupId);
+    return this.getStatus();
+  }
+
+  private bind(chatId: string, groupId: string | null, route?: CommandRoute) {
     const id = chatId.trim();
     if (!id) throw new Error('请输入会话 ID');
     const bindings: Record<string, string> = Object.assign(Object.create(null), this.config.chatBindings);
     if (groupId?.trim()) bindings[id] = groupId.trim();
     else delete bindings[id];
-    return this.saveConfig({ chatBindings: bindings });
+    const previous = this.config;
+    const next = normalize(previous, { chatBindings: bindings });
+    this.persist(next, this.chats);
+    if (route) {
+      // An ordered /bind or /unbind changes only its own queue's destination. Carry
+      // other unchanged queues forward, never stale routes or detached replies.
+      route.config = next;
+      route.bound = next.chatBindings[id];
+      for (const [chat, { route: queued }] of this.commands) {
+        if (queued.config === previous && queued.bound === next.chatBindings[chat]) queued.config = next;
+      }
+    }
+    this.changed();
+  }
+
+  private current(id: string, route: CommandRoute) {
+    return !this.disposed && route.config === this.config && route.bound === this.config.chatBindings[id] &&
+      route.ws === this.socket && this.authenticated && route.ws.readyState === WebSocket.OPEN;
+  }
+
+  /** Pin queued work to its originating config and connection, including an off/on round trip.
+   * App sync can add a binding in place, so also pin the destination when known. */
+  private normal(id?: string): Active {
+    const { config, connectionEpoch } = this;
+    const bound = id && config.chatBindings[id];
+    return () => !this.disposed && config === this.config && !config.approvalChatIds?.length &&
+      (!id || bound === config.chatBindings[id]) && connectionEpoch === this.connectionEpoch &&
+      (!this.authenticated || this.socket?.readyState === WebSocket.OPEN);
   }
 
   start(): WeComBotStatus {
@@ -251,12 +307,11 @@ export class WeComBridge {
   dispose() {
     this.disposed = true;
     this.stop();
-    // Release messages waiting for a rate-limit slot; they see `disposed` and give up.
-    for (const wake of [...this.waiters]) wake();
   }
 
   private updateSubscription() {
-    if (!this.disposed && (this.running || this.config.appSync.enabled)) {
+    const appDelivery = this.config.appSync.enabled && !this.config.approvalChatIds?.length;
+    if (!this.disposed && (this.running || appDelivery)) {
       this.unsubscribe ??= this.host.subscribePush(msg => this.onPush(msg));
     } else {
       this.unsubscribe?.();
@@ -268,8 +323,16 @@ export class WeComBridge {
     this.socket = undefined;
     this.connectedAt = undefined;
     this.authenticated = false;
+    this.approvals.clear();
+    this.advanceConnection();
     clearTimeout(this.heartbeat);
     for (const ack of this.pending.values()) ack.finish(new Error('连接已关闭'));
+  }
+
+  // An offline REST job must not migrate to a newly authenticated socket, either.
+  private advanceConnection() {
+    this.connectionEpoch++;
+    for (const wake of [...this.waiters]) wake();
   }
 
   private scheduleReconnect() {
@@ -301,6 +364,7 @@ export class WeComBridge {
       void this.request(ws, subscribeFrame(this.config.botId, this.config.secret), () => {
         if (ws !== this.socket) return;
         this.authenticated = true;
+        this.advanceConnection();
         this.retries = 0;
         this.lastError = undefined;
         const ping = () => {
@@ -366,6 +430,20 @@ export class WeComBridge {
     });
   }
 
+  private async decide(cb: Callback, text: string): Promise<string> {
+    const denied = '审批无效、已过期或已由本机处理，请在本机核对。';
+    const m = /^\/(approve|cancel)\s+([0-9a-f]{24})$/i.exec(text);
+    const group = this.config.chatBindings[cb.chatId];
+    if (!m || !group || !this.host.answerApproval || !this.config.allowedUserIds.includes(cb.userId) ||
+        !this.config.approvalChatIds?.includes(cb.chatId)) return denied;
+    const ticket = this.approvals.take(m[2], cb.chatId, group);
+    if (!ticket) return denied;
+    try {
+      await this.host.answerApproval(group, ticket.task, ticket.ask, m[1].toLowerCase());
+      return '已确认本次计划决定。';
+    } catch { return denied; }
+  }
+
   private allowed(cb: Callback) {
     return !this.config.allowedUserIds.length || this.config.allowedUserIds.includes(cb.userId);
   }
@@ -397,19 +475,25 @@ export class WeComBridge {
     }
     this.lastInboundAt = now;
     this.stats.inboundCount++;
+    const previous = this.commands.get(cb.chatId);
+    const prior = previous && this.current(cb.chatId, previous.route) ? previous : undefined;
+    const route: CommandRoute = prior?.route ?? { ws, config: this.config, bound: this.config.chatBindings[cb.chatId] };
+    const active = () => this.current(cb.chatId, route) && this.allowed(cb);
+    const approvalMode = !!route.config.approvalChatIds?.length;
     this.changed();
+    if (!active() || (event && approvalMode)) return;
     if (event && cb.eventType === 'enter_chat') return this.welcome(ws, cb, deadline);
 
-    // Keep /bind, subsequent messages and approvals in arrival order for each chat.
-    // A slow Cage lookup or disk operation must not consume WeCom's 5s passive reply window.
-    // Card clicks get no stream reply: their only passive answer is the card update.
+    // Only queued commands share the mutable route advanced by an ordered /bind. Replies
+    // and follow-ups take their own snapshot so a later bind cannot redirect them.
     let deferred = false;
-    const timer = event ? undefined : setTimeout(() => {
+    const timer = event || approvalMode ? undefined : setTimeout(() => {
+      if (!active()) return;
       deferred = true;
       this.reply(ws, cb.chatId, cb.reqId, '已收到，正在处理。结果会发到当前会话。');
     }, 3000);
-    const work = (this.commands.get(cb.chatId) ?? Promise.resolve()).then(async () => {
-      if (ws !== this.socket || !this.authenticated || !this.allowed(cb)) return;
+    const work = (prior?.work ?? Promise.resolve()).then(async () => {
+      if (!active()) return;
       let result: CommandOutput;
       try {
         const syncedIds = () => this.syncedIds();
@@ -417,24 +501,33 @@ export class WeComBridge {
           groupId: this.config.chatBindings[cb.chatId] ?? this.config.defaultGroupId,
           get syncedGroupIds() { return syncedIds(); },
           replayHistoryCount: this.config.appSync.replayHistoryCount,
-          syncGroups: () => this.syncGroups(), replayHistory: (group, count) => this.history(group, count),
-          bind: group => this.bindChat(cb.chatId, group), recordEcho: (id, text) => this.recordEcho(id, text),
-          checkActive: () => {
-            if (ws !== this.socket || !this.authenticated || !this.allowed(cb)) throw new Error('会话已关闭或权限已更改');
-          },
+          syncGroups: () => this.queueSync({}, active), replayHistory: (group, count) => this.history(group, count),
+          bind: group => { check(active); this.bind(cb.chatId, group, route); },
+          recordEcho: (id, text) => this.recordEcho(id, text),
+          checkActive: () => check(active),
         };
-        result = event ? await handleCardEvent(this.host, ctx, cb.eventKey ?? '') : await handleCommand(this.host, ctx, cb.text);
-      } catch (error) { result = `处理失败：${this.safeError(error)}`; }
-      if (ws !== this.socket || !this.authenticated || !this.allowed(cb)) return;
+        const text = cb.text.trim().replace(/^@[^\s@]+\s+/u, '');
+        // Approval-only mode is closed to all ordinary chat commands, including /bind, numeric answers and free text.
+        if (this.config.approvalChatIds?.length || /^\/(?:approve|cancel\s+)/i.test(text) || /\b[a-f0-9]{24}\b/i.test(text)) {
+          result = await this.decide(cb, text);
+        } else {
+          result = event ? await handleCardEvent(this.host, ctx, cb.eventKey ?? '') : await handleCommand(this.host, ctx, cb.text);
+        }
+      } catch (error) {
+        if (!active()) return;
+        result = `处理失败：${this.safeError(error)}`;
+      }
+      if (!active()) return;
       clearTimeout(timer);
+      const deliver = this.normal(cb.chatId);
       const { text, card, followUpChunks } = typeof result === 'string' ? { text: result, card: undefined, followUpChunks: undefined } : result;
       if (event) {
         // Replace the clicked card (WeCom only accepts this within 5 seconds and with the clicked card's task_id),
         // then push the confirmation as an ordinary message.
         if (card && cb.taskId) void this.respondInTime(ws, cb.chatId, updateCardFrame(cb.reqId, { ...card, task_id: cb.taskId }), deadline, '更新卡片');
         void this.dispatch(cb.chatId, async () => {
-          await this.sendText(cb.chatId, text);
-          await this.sendChunks(cb.chatId, followUpChunks ?? []);
+          await this.sendText(cb.chatId, text, deliver);
+          await this.sendChunks(cb.chatId, followUpChunks ?? [], deliver);
         }).catch(error => this.report(error));
         return;
       }
@@ -442,57 +535,62 @@ export class WeComBridge {
       if (!deferred) this.reply(ws, cb.chatId, cb.reqId, chunks.shift()!);
       chunks.push(...(followUpChunks ?? []));
       if (chunks.length || card) void this.dispatch(cb.chatId, async () => {
-        if (ws !== this.socket || !this.allowed(cb)) return;
-        await this.sendChunks(cb.chatId, chunks);
+        await this.sendChunks(cb.chatId, chunks, deliver);
         // Commands already supplied the complete Markdown catalog, including entries beyond the six-button cap.
         // The text response above is the fallback for clients that reject cards.
-        if (card) await this.pushCard(cb.chatId, card).catch(() => {});
+        if (card) await this.pushCard(cb.chatId, card, deliver).catch(() => {});
       }).catch(error => this.report(error));
     }).catch(error => {
-      if (ws === this.socket) { this.lastError = this.safeError(error); this.changed(); }
+      if (active()) this.report(error);
     }).finally(() => {
       clearTimeout(timer);
-      if (this.commands.get(cb.chatId) === work) this.commands.delete(cb.chatId);
+      if (this.commands.get(cb.chatId)?.work === work) this.commands.delete(cb.chatId);
     });
-    this.commands.set(cb.chatId, work);
+    this.commands.set(cb.chatId, { work, route });
   }
 
   // enter_chat（用户当天首次进入单聊）：5 秒内用 aibot_respond_welcome_msg 回欢迎语（官方示例只有 text），
   // 目录卡片另用 aibot_send_msg 主动推送。没给机器人发过消息的用户收不到主动推送，所以欢迎语本身就列出项目组。
   private welcome(ws: WebSocket, cb: Callback, deadline: number) {
+    const active = this.normal(cb.chatId);
     void this.host.listGroups().then(async groups => {
-      if (ws !== this.socket || !this.allowed(cb)) return;
+      if (!active()) return;
       const bound = this.config.chatBindings[cb.chatId] ?? this.config.defaultGroupId;
       const synced = this.syncedIds();
       const catalog = buildGroupCatalogCard(groups, bound, synced);
       const welcomed = await this.respondInTime(ws, cb.chatId, welcomeFrame(cb.reqId, buildWelcomeText(groups, bound, synced)), deadline, '发送欢迎语');
-      if (ws !== this.socket || !this.allowed(cb)) return;
-      if (!welcomed) return this.deliverCatalog(cb.chatId, catalog);
-      if (catalog.card) await this.dispatch(cb.chatId, () => this.pushCard(cb.chatId, catalog.card!)).catch(() => {});
-    }).catch(error => { if (ws === this.socket) this.report(error); });
+      if (!active()) return;
+      if (!welcomed) return this.deliverCatalog(cb.chatId, catalog, active);
+      if (catalog.card) await this.dispatch(cb.chatId, () => this.pushCard(cb.chatId, catalog.card!, active)).catch(() => {});
+    }).catch(error => { if (active()) this.report(error); });
   }
 
   /** Passive reply that is only valid for a few seconds (welcome text, card update). */
   private async respondInTime(ws: WebSocket, chatId: string, frame: WeComFrame, deadline: number, action: string) {
+    const active = this.normal(chatId);
     try {
       if (!await this.slot(chatId, deadline)) throw new Error('该会话已达到企业微信频率上限，无法在 5 秒内回复');
-      if (ws !== this.socket) return false;
+      if (!active()) return false;
       await this.request(ws, frame);
+      if (!active()) return false;
       this.sent();
       return true;
     } catch (error) {
+      if (!active()) return false;
       if (isRateLimitError(error)) this.rateLimited(chatId, error, 0, false);
-      if (ws === this.socket && !this.disposed) { this.lastError = `${action}失败：${this.safeError(error)}`; this.changed(); }
+      this.lastError = `${action}失败：${this.safeError(error)}`;
+      this.changed();
       return false;
     }
   }
 
   // Passive stream replies count towards the per-chat limit too. Their req_id stays valid long enough to wait.
   private reply(ws: WebSocket, chatId: string, reqId: string, text: string) {
+    const route = { ws, config: this.config, bound: this.config.chatBindings[chatId] };
     void this.slot(chatId).then(() => {
-      if (ws !== this.socket || ws.readyState !== WebSocket.OPEN) return;
+      if (!this.current(chatId, route)) return;
       ws.send(JSON.stringify(replyFrame(reqId, text)), error => {
-        if (ws !== this.socket) return;
+        if (!this.current(chatId, route)) return;
         if (error) this.lastError = this.safeError(error);
         else { this.stats.outboundCount++; this.lastOutboundAt = Date.now(); }
         this.changed();
@@ -546,7 +644,7 @@ export class WeComBridge {
   }
 
   private report(error: unknown) {
-    if (this.disposed) return;
+    if (this.disposed || error instanceof StaleDelivery) return;
     this.lastError = this.safeError(error);
     this.changed();
   }
@@ -626,26 +724,36 @@ export class WeComBridge {
     return chunkMarkdownForWeCom(text, Math.min(this.config.maxMsgChars, APPCHAT_MARKDOWN_MAX_BYTES), APPCHAT_MARKDOWN_MAX_BYTES);
   }
 
-  private async sendText(id: string, text: string, groupId?: string, keep?: () => boolean) {
-    await this.sendChunks(id, this.chunksFor(text), groupId, keep);
+  private async sendText(id: string, text: string, active: Active, groupId?: string) {
+    await this.sendChunks(id, this.chunksFor(text), active, groupId);
   }
 
-  private async sendChunks(id: string, chunks: string[], groupId?: string, keep: () => boolean = () => true) {
-    for (const chunk of chunks) {
-      if (!keep()) return;
-      await this.sendToChat(id, chunk, groupId);
-    }
+  private async sendChunks(id: string, chunks: string[], active: Active, groupId?: string) {
+    check(active);
+    for (const chunk of chunks) await this.sendToChat(id, chunk, active, groupId);
   }
 
-  private async sendToChat(id: string, chunk: string, groupId?: string) {
+  // The app client may await a token or refresh one before making its actual request.
+  // Recheck when it resolves the API endpoint, not just when we call the client.
+  private appRoute(active: Active) {
+    const cfg = this.config.appSync;
+    return { ...cfg, get apiBaseUrl() { check(active); return cfg.apiBaseUrl; } };
+  }
+
+  private async sendToChat(id: string, chunk: string, active: Active, groupId?: string) {
     for (let attempt = 0; ; attempt++) {
-      if (this.disposed) throw new Error('企业微信尚未连接或认证');
+      check(active);
       let failure: unknown = new Error('企业微信尚未连接或认证');
       const ws = this.socket;
       if (ws && this.authenticated) {
         await this.slot(id);
-        try { await this.request(ws, pushFrame(id, this.chatType(id), chunk)); this.sent(); return; }
-        catch (error) { failure = error; }
+        check(active);
+        try {
+          await this.request(ws, pushFrame(id, this.chatType(id), chunk));
+          check(active);
+          this.sent();
+          return;
+        } catch (error) { check(active); failure = error; }
       }
       if (this.restTarget(id, groupId)) {
         // A chunk sized for the long connection is split again for appchat/send (2048 bytes).
@@ -653,11 +761,10 @@ export class WeComBridge {
           : chunkMarkdownForWeCom(chunk, APPCHAT_MARKDOWN_MAX_BYTES, APPCHAT_MARKDOWN_MAX_BYTES);
         // The app channel has its own limits, so a long-connection rate limit does not hold it back.
         if (isRateLimitError(failure)) this.noteRateHit(failure);
+        const rest = () => active() && this.restTarget(id, groupId);
+        const cfg = this.appRoute(rest);
         for (const part of parts) {
-          await this.withRateLimit(id, async () => {
-            await this.appApi.sendAppChatMarkdown(this.config.appSync, id, part);
-            this.sent();
-          });
+          await this.withRateLimit(id, rest, () => this.appApi.sendAppChatMarkdown(cfg, id, part));
         }
         return;
       }
@@ -665,27 +772,64 @@ export class WeComBridge {
     }
   }
 
-  private async withRateLimit(id: string, send: () => Promise<void>, retry = true) {
+  private async withRateLimit(id: string, active: Active, send: () => Promise<void>, retry = true) {
     for (let attempt = 0; ; attempt++) {
+      check(active);
       await this.slot(id);
-      try { return await send(); }
-      catch (error) { if (!this.rateLimited(id, error, attempt, retry)) throw error; }
+      check(active);
+      try { await send(); }
+      catch (error) {
+        check(active);
+        if (!this.rateLimited(id, error, attempt, retry)) throw error;
+        continue;
+      }
+      check(active);
+      this.sent();
+      return;
     }
   }
 
   /** Cards only travel over the long connection. A failure is left to the caller's Markdown fallback. */
-  private pushCard(id: string, card: WeComTemplateCard) {
-    return this.withRateLimit(id, async () => {
+  private pushCard(id: string, card: WeComTemplateCard, active: Active) {
+    return this.withRateLimit(id, active, async () => {
       const ws = this.socket;
       if (!ws || !this.authenticated) throw new Error('企业微信尚未连接或认证');
       await this.request(ws, pushCardFrame(id, this.chatType(id), card));
-      this.sent();
     }, false);
+  }
+
+  private approvalNotices(msg: Extract<PushMessage, {kind:'groupEvents' | 'groupNotice'}>) {
+    const config = this.config, ws = this.socket;
+    const group = msg.groupId;
+    const chats = config.approvalChatIds?.filter(id => config.chatBindings[id] === group) ?? [];
+    if (!ws || !this.authenticated || !chats.length || !config.allowedUserIds.length) return;
+    const send = (id: string, notice: {text:string; token?:string}) => {
+      // Never forward approval tokens over the separate app-chat fallback channel.
+      const active = () => !this.disposed && config === this.config && ws === this.socket && this.authenticated &&
+        ws.readyState === WebSocket.OPEN && config.chatBindings[id] === group &&
+        (!notice.token || this.approvals.valid(notice.token));
+      void this.lane(id, () => this.withRateLimit(id, active,
+        () => this.request(ws, pushFrame(id, this.chatType(id), notice.text))))
+        .catch(() => { if (active()) this.report(new Error('审批提醒未送达，请在本机核对')); });
+    };
+    if (msg.kind === 'groupNotice') {
+      if ((msg.level === 'alert' || msg.level === 'failed') && config.pushTaskStatus) for (const id of chats) send(id, {text:'协作任务出现异常，请在本机核对。'});
+      return;
+    }
+    for (const e of msg.events) {
+      this.approvals.observe(group, e);
+      if (e.type === 'ask' ? !config.pushAsks : e.type === 'turn.end' ? !config.pushTurns : !config.pushTaskStatus) continue;
+      for (const id of chats) {
+        const notice = this.approvals.notice(group, id, e);
+        if (notice) send(id, notice);
+      }
+    }
   }
 
   private onPush(msg: PushMessage) {
     if (!this.authenticated && !this.config.appSync.enabled) return;
     if (msg.kind !== 'groupEvents' && !(msg.kind === 'groupNotice' && msg.level === 'alert')) return;
+    if (this.config.approvalChatIds?.length) return this.approvalNotices(msg);
     const ids = this.targets(msg.groupId);
     if (!ids.length) return;
     const events = msg.kind === 'groupEvents' ? msg.events.filter(e => {
@@ -693,16 +837,22 @@ export class WeComBridge {
       return e.type === 'turn.end' || e.type === 'ask' || e.type === 'group.task' || e.type === 'result';
     }) : [];
     if (!events.length && msg.kind !== 'groupNotice') return;
+    const active = this.normal();
+    const targets = ids.map(id => {
+      const current = this.normal(id);
+      return { id, keep: () => current() && this.targets(msg.groupId).includes(id) };
+    });
     this.background(async () => {
+      if (!active()) return;
       const { config } = await this.host.getGroup(msg.groupId);
+      if (!active()) return;
       const names = memberNames(config.members, id => this.host.nameOf(id));
       const texts = msg.kind === 'groupNotice' ? [this.config.pushTaskStatus && `**⚠️【${config.name}】${msg.title}**\n${msg.body}`] :
         events.map(e => formatGroupEvent(e, config.name, names, this.config));
       for (const text of texts) {
         if (!text) continue;
-        for (const id of ids) {
-          const keep = () => this.targets(msg.groupId).includes(id);
-          void this.lane(id, () => this.sendText(id, text, msg.groupId, keep)).catch(error => this.report(error));
+        for (const { id, keep } of targets) {
+          void this.lane(id, () => this.sendText(id, text, keep, msg.groupId)).catch(error => this.report(error));
         }
       }
     });
@@ -711,28 +861,35 @@ export class WeComBridge {
   private syncedIds() { return new Set(Object.keys(this.syncedGroups)); }
 
   /** Pushes the catalog card, falling back to the Markdown list when the card is rejected. */
-  private deliverCatalog(id: string, catalog: ReturnType<typeof buildGroupCatalogCard>) {
+  private deliverCatalog(id: string, catalog: ReturnType<typeof buildGroupCatalogCard>, active: Active) {
     return this.dispatch(id, async () => {
       if (catalog.card) {
-        try { await this.pushCard(id, catalog.card); return; }
-        catch (error) { if (!this.socket || !this.authenticated) throw error; }
+        try { await this.pushCard(id, catalog.card, active); return; }
+        catch (error) { if (!active() || !this.socket || !this.authenticated) throw error; }
       }
-      await this.sendText(id, catalog.markdown);
+      await this.sendText(id, catalog.markdown, active);
     });
   }
 
   private async history(groupId: string, count = this.config.appSync.replayHistoryCount || 8, afterSeq?: number) {
+    if (this.config.approvalChatIds?.length) throw new Error('审批专用模式暂停历史回放');
+    const active = this.normal();
     const detail = await this.host.getGroup(groupId);
+    check(active);
     const names = memberNames(detail.config.members, id => this.host.nameOf(id));
     return formatHistoryReplay(afterSeq === undefined ? detail : { ...detail, events: detail.events.filter(e => e.seq > afterSeq) }, names, count, this.config);
   }
 
   async replayHistory(groupId: string, opts: { chatId?: string; count?: number } = {}) {
     try {
-      const chatId = opts.chatId?.trim() || this.syncedGroups[groupId]?.chatId || this.targets(groupId)[0] || this.chats[0]?.chatId;
+      const chatId = opts.chatId?.trim() || this.syncedGroups[groupId]?.chatId || this.targets(groupId)[0];
       if (!chatId) throw new Error('尚无可用会话，请先同步项目组或绑定企业微信会话。');
+      const bound = this.config.chatBindings[chatId];
+      if (bound && bound !== groupId) throw new Error('该会话已绑定其他项目组，无法回放历史。');
+      const active = this.normal(chatId);
       const replay = await this.history(groupId, opts.count);
-      await this.dispatch(chatId, () => this.sendText(chatId, replay.text, groupId));
+      await this.dispatch(chatId, () => this.sendText(chatId, replay.text, active, groupId));
+      check(active);
       return { ok: true, count: replay.count };
     } catch (error) { return { ok: false, count: 0, error: this.safeError(error) }; }
   }
@@ -740,23 +897,34 @@ export class WeComBridge {
   getEgressIp(viaCageSsh = this.config.appSync.viaCageSsh) { return this.appApi.probeEgressIp(viaCageSsh); }
 
   syncGroups(opts: { groupId?: string; replayHistory?: boolean } = {}): Promise<WeComSyncResult> {
-    // Manual syncs and lifecycle hooks share one order, including ownership of the replay cursor.
-    const next = this.syncQueue.then(() => this.runSync(opts));
+    return this.queueSync(opts, this.normal());
+  }
+
+  private queueSync(opts: { groupId?: string; replayHistory?: boolean }, active: Active) {
+    if (this.config.approvalChatIds?.length) return Promise.resolve({ ok: false, items: [], summary: '审批专用模式暂停群同步' });
+    // Capture permissions before queueing, including when waiting behind an app request.
+    const next = this.syncQueue.then(() => this.runSync(opts, active));
     this.syncQueue = next.then(() => {}, () => {});
     return next;
   }
 
-  private async syncAppGroup(group: GroupSummary, cfg: WeComAppSyncConfig, replayHistory: boolean): Promise<WeComGroupSyncItem> {
+  private async syncAppGroup(group: GroupSummary, active: Active, replayHistory: boolean): Promise<WeComGroupSyncItem> {
+    check(active);
+    const cfg = this.appRoute(active);
     const old = this.syncedGroups[group.id];
     const name = ((cfg.groupNamePrefix || '') + group.name).slice(0, 50);
     let chatId = old?.chatId || deterministicWeComChatId(group.id);
     let action: WeComGroupSyncItem['action'] = 'updated';
     if (!old) {
       const created = await this.appApi.createAppChat(cfg, { chatid: chatId, name, owner: cfg.ownerUserId, userlist: cfg.memberUserIds });
+      check(active);
       chatId = created.chatId;
       action = created.alreadyExisted ? 'adopted' : 'created';
     }
-    if (action !== 'created') await this.appApi.updateAppChat(cfg, { chatid: chatId, name });
+    if (action !== 'created') {
+      await this.appApi.updateAppChat(cfg, { chatid: chatId, name });
+      check(active);
+    }
 
     const record = { ...old, chatId, name, syncedAt: Date.now() };
     this.syncedGroups[group.id] = record;
@@ -766,8 +934,12 @@ export class WeComBridge {
 
     const item: WeComGroupSyncItem = { groupId: group.id, groupName: group.name, action, chatId };
     if (replayHistory && cfg.replayHistoryCount > 0) {
+      const deliver = this.normal(chatId);
       const replay = await this.history(group.id, cfg.replayHistoryCount, record.replayedSeq);
-      await this.dispatch(chatId, () => this.sendText(chatId, replay.text, group.id));
+      check(active);
+      await this.dispatch(chatId, () => this.sendText(chatId, replay.text, deliver, group.id));
+      check(active);
+      check(deliver);
       item.replayedCount = replay.count;
       if (replay.lastSeq !== undefined) {
         record.replayedSeq = replay.lastSeq;
@@ -777,19 +949,21 @@ export class WeComBridge {
     return item;
   }
 
-  private async runSync(opts: { groupId?: string; replayHistory?: boolean }): Promise<WeComSyncResult> {
+  private async runSync(opts: { groupId?: string; replayHistory?: boolean }, active: Active): Promise<WeComSyncResult> {
     const items: WeComSyncResult['items'] = [];
     let error: string | undefined;
     try {
-      if (this.disposed) throw new Error('企业微信桥接已关闭');
+      check(active);
       const groups = (await this.host.listGroups()).filter(g => opts.groupId === undefined || g.id === opts.groupId);
+      check(active);
       if (opts.groupId && !groups.length) throw new Error('找不到指定的项目组。');
       const cfg = this.config.appSync;
       if (cfg.enabled) {
         if (!cfg.corpId || !cfg.appSecret || cfg.memberUserIds.length < 2) throw new Error('请配置企业 ID、自建应用 Secret 和至少 2 个不同的成员 UserID。');
         for (const group of groups) {
-          try { items.push(await this.syncAppGroup(group, cfg, opts.replayHistory !== false)); }
+          try { items.push(await this.syncAppGroup(group, active, opts.replayHistory !== false)); }
           catch (err) {
+            check(active);
             error = this.safeError(err);
             items.push({ groupId: group.id, groupName: group.name, chatId: this.syncedGroups[group.id]?.chatId, action: 'failed', error });
           }
@@ -800,13 +974,18 @@ export class WeComBridge {
         if (!this.chats.length) throw new Error('尚无已知会话，请先在企业微信中打开机器人并发送消息。');
         const singles = this.chats.filter(c => c.chatType === 'single');
         for (const chat of singles.length ? singles : this.chats) {
+          check(active);
           const catalog = buildGroupCatalogCard(groups, this.config.chatBindings[chat.chatId], this.syncedIds());
-          try { await this.deliverCatalog(chat.chatId, catalog); }
+          try { await this.deliverCatalog(chat.chatId, catalog, this.normal(chat.chatId)); }
           catch (err) { error = this.safeError(err); }
         }
         for (const g of groups) items.push({ groupId: g.id, groupName: g.name, action: error ? 'failed' : 'catalog', error });
       }
     } catch (err) { error = this.safeError(err); }
+    if (!active()) {
+      const summary = new StaleDelivery().message;
+      return { ok: false, items: [], summary, error: summary };
+    }
     this.lastSyncAt = Date.now();
     this.lastSyncError = error;
     try { this.persist(this.config, this.chats); }
@@ -816,27 +995,44 @@ export class WeComBridge {
   }
 
   onGroupChanged(kind: 'created' | 'updated' | 'deleted', groupId: string) {
+    this.approvals.clear(groupId);
+    if (this.config.approvalChatIds?.length && kind !== 'deleted') return;
+    const active = this.normal();
     const report = (err: unknown) => {
+      if (!active() || err instanceof StaleDelivery) return;
       this.lastSyncError = this.safeError(err);
       this.changed();
     };
     if (kind === 'deleted') {
       this.syncQueue = this.syncQueue.then(() => {
         delete this.syncedGroups[groupId];
-        for (const [chat, group] of Object.entries(this.config.chatBindings)) if (group === groupId) delete this.config.chatBindings[chat];
+        const { chatBindings, approvalChatIds } = this.config;
+        if (approvalChatIds?.some(id => chatBindings[id] === groupId)) {
+          // Losing the last approval chat must not silently turn on ordinary app delivery.
+          const remaining = approvalChatIds.filter(id => chatBindings[id] !== groupId);
+          const next = normalize(this.config, { enabled: false, approvalChatIds: remaining,
+            appSync: remaining.length ? undefined : { enabled: false } });
+          for (const [chat, group] of Object.entries(chatBindings)) if (group === groupId) delete next.chatBindings[chat];
+          this.persist(next, this.chats);
+          this.stop();
+          return;
+        }
+        for (const [chat, group] of Object.entries(chatBindings)) if (group === groupId) delete chatBindings[chat];
         this.persist(this.config, this.chats);
         this.changed();
-      }).catch(report);
+      }).catch(error => this.report(error));
     } else if (this.config.appSync.enabled && this.config.appSync.autoCreateOnGroupChange) {
       void this.syncGroups({ groupId, replayHistory: kind === 'created' }).catch(report);
     }
-    const ws = this.socket;
-    if (ws && this.authenticated && this.config.autoPushCatalog) {
+    if (active() && this.authenticated && this.config.autoPushCatalog) {
       void this.syncQueue.then(async () => {
-        if (ws !== this.socket || !this.config.autoPushCatalog) return;
+        if (!active()) return;
         const groups = await this.host.listGroups();
+        if (!active()) return;
         for (const chat of this.chats.filter(c => c.chatType === 'single')) {
-          try { await this.deliverCatalog(chat.chatId, buildGroupCatalogCard(groups, this.config.chatBindings[chat.chatId], this.syncedIds())); }
+          if (!active()) return;
+          const catalog = buildGroupCatalogCard(groups, this.config.chatBindings[chat.chatId], this.syncedIds());
+          try { await this.deliverCatalog(chat.chatId, catalog, this.normal(chat.chatId)); }
           catch (err) { report(err); }
         }
       }).catch(report);
@@ -846,10 +1042,13 @@ export class WeComBridge {
   async testPush(chatId?: string, text?: string): Promise<{ ok: boolean; error?: string }> {
     const ws = this.socket;
     if (!this.authenticated || !ws) return { ok: false, error: '企业微信尚未连接或认证' };
+    if (this.config.approvalChatIds?.length) return { ok: false, error: '审批专用模式暂停测试推送' };
     const id = chatId?.trim() || Object.keys(this.config.chatBindings)[0] || this.chats[0]?.chatId;
     if (!id) return { ok: false, error: '尚无可用会话，请先在企业微信中给机器人发消息。' };
+    const active = this.normal(id);
     try {
-      await this.dispatch(id, () => this.sendText(id, text?.trim() || '✅ AgentCollab 企业微信测试推送'));
+      await this.dispatch(id, () => this.sendText(id, text?.trim() || '✅ AgentCollab 企业微信测试推送', active));
+      check(active);
       return { ok: true };
     } catch (error) { return { ok: false, error: this.safeError(error) }; }
   }

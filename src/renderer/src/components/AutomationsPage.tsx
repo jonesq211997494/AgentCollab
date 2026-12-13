@@ -1,19 +1,20 @@
 // 「设置 → 定时巡检」：配置周期/Cron 后台自动化任务（可选 Git Worktree 隔离），并在待审查队列中一键采纳或丢弃。
 import { Check, Clock, GitBranch, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AutomationJob, AutomationJobInput, AutomationRunRecord, AutomationSchedule } from '../../../shared/workbench';
 import { bridge, cleanError } from '../api';
 import { askConfirm, toast, useStore } from '../store';
 import {
   wbCreateAutomation,
-  wbDecideAutomationRun,
   wbDeleteAutomation,
   wbListAutomationRuns,
   wbListAutomations,
   wbRunAutomationNow,
   wbUpdateAutomation,
 } from '../workbenchApi';
-import { EmptyState, Modal, Spinner, fmtTime } from './ui';
+import { EmptyState, Modal, Spinner, fmtTime, useNow } from './ui';
+import { upcomingRuns } from '../../../shared/schedule';
+import { AutomationReview } from './AutomationReview';
 
 function fmtSchedule(s: AutomationSchedule): string {
   if (s.kind === 'interval') return `每 ${s.intervalMin ?? 60} 分钟`;
@@ -40,19 +41,26 @@ export function AutomationsPage() {
   const [runs, setRuns] = useState<AutomationRunRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [runningId, setRunningId] = useState<string>();
-  const [decidingId, setDecidingId] = useState<string>();
+  const [reviewId, setReviewId] = useState<string>();
+  const [filter, setFilter] = useState('all');
+  const [query, setQuery] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const seq = useRef(0);
   const [showNew, setShowNew] = useState(false);
 
   const load = useCallback(async (quiet = false) => {
+    const request = ++seq.current;
     if (!quiet) setLoading(true);
     try {
-      const [j, r] = await Promise.all([wbListAutomations(), wbListAutomationRuns(30)]);
+      const [j, r] = await Promise.all([wbListAutomations(), wbListAutomationRuns(200)]);
+      if (seq.current !== request) return;
+      setLoadError('');
       setJobs(j);
       setRuns(r);
     } catch (e) {
-      if (!quiet) toast(`加载定时巡检失败：${cleanError(e)}`, 'error');
+      if (seq.current === request) setLoadError('载入失败，请刷新后再操作：' + cleanError(e));
     } finally {
-      if (!quiet) setLoading(false);
+      if (seq.current === request) setLoading(false);
     }
   }, []);
 
@@ -67,6 +75,7 @@ export function AutomationsPage() {
     });
     return () => {
       clearTimeout(timer);
+      seq.current++;
       unsub?.();
     };
   }, [load]);
@@ -108,18 +117,10 @@ export function AutomationsPage() {
     }
   };
 
-  const decide = async (run: AutomationRunRecord, decision: 'merged' | 'discarded') => {
-    setDecidingId(run.id);
-    try {
-      await wbDecideAutomationRun(run.id, decision);
-      toast(decision === 'merged' ? '已合并到原来的分支，临时 worktree 已清理' : run.worktreePath ? '已丢弃，临时 worktree 和分支已清理' : '已丢弃这条记录', 'success');
-      await load();
-    } catch (e) {
-      toast(`处理失败：${cleanError(e)}`, 'error');
-    } finally {
-      setDecidingId(undefined);
-    }
-  };
+  const visible = runs.filter(run =>
+    (filter === 'all' || run.status === filter || (filter === 'failed' && run.cleanupWarning)) &&
+    [run.jobName, run.target, run.branch, run.summary, run.error].join(' ').toLowerCase().includes(query.trim().toLowerCase())
+  );
 
   return (
     <div className="page">
@@ -141,6 +142,7 @@ export function AutomationsPage() {
           </div>
         </header>
 
+        {loadError && <p className="danger" role="alert">{loadError}</p>}
         <section className="card">
           <div className="card-title">
             <Clock size={16} />
@@ -215,11 +217,24 @@ export function AutomationsPage() {
             <span>待审查与历史记录</span>
             <span className="chip warn">{runs.filter((r) => r.status === 'pending_review').length} 待审</span>
           </div>
-          {runs.length === 0 ? (
+          <div className="review-filters">
+            <input aria-label="查找巡检记录" className="input" placeholder="搜索任务、项目组、分支或摘要" value={query} onChange={e => setQuery(e.target.value)} />
+            <select className="input select" aria-label="筛选巡检状态" value={filter} onChange={e => setFilter(e.target.value)}>
+              <option value="all">全部记录</option>
+              <option value="pending_review">待审查</option>
+              <option value="running">运行中</option>
+              <option value="failed">失败或待清理</option>
+              <option value="done">已完成</option>
+              <option value="merged">已采纳</option>
+              <option value="discarded">已丢弃</option>
+            </select>
+          </div>
+          {!visible.length && !!runs.length && <p className="muted small">没有符合条件的记录。</p>}
+          {runs.length === 0 && !loading && !loadError ? (
             <div className="muted small">还没有巡检运行记录。点上面任务里的「立即跑一次」可以试跑。</div>
           ) : (
             <div className="auto-list">
-              {runs.map((run) => {
+              {visible.map((run) => {
                 const st = RUN_STATUS[run.status];
                 return (
                   <div key={run.id} className="auto-row">
@@ -239,24 +254,14 @@ export function AutomationsPage() {
                         <div className="small auto-summary">{run.summary}</div>
                       )}
                       {run.diffStat && <pre className="auto-diff-stat mono">{run.diffStat}</pre>}
+                      {run.cleanupWarning && <div className="danger small">{run.cleanupWarning}</div>}
+                      {run.worktreePath && run.status !== 'running' && <div className="mono small auto-summary">{run.worktreePath}</div>}
                       {run.error && <div className="danger small">{run.error}</div>}
                     </div>
-                    {run.status === 'failed' && run.worktreePath && (
-                      <div className="row">
-                        <button className="btn sm" disabled={decidingId === run.id} onClick={() => void decide(run, 'discarded')}>
-                          {decidingId === run.id ? <Spinner size={12} /> : <Trash2 size={13} />} 清理 worktree
-                        </button>
-                      </div>
-                    )}
-                    {run.status === 'pending_review' && (
-                      <div className="row">
-                        <button className="btn sm primary" disabled={decidingId === run.id} onClick={() => void decide(run, 'merged')}>
-                          {decidingId === run.id ? <Spinner size={12} /> : <Check size={13} />} 合并采纳
-                        </button>
-                        <button className="btn sm" disabled={decidingId === run.id} onClick={() => void decide(run, 'discarded')}>
-                          <Trash2 size={13} /> 丢弃
-                        </button>
-                      </div>
+                    {(run.status === 'pending_review' || (run.worktreePath && (run.status === 'failed' || (run.status === 'merged' && run.cleanupWarning)))) && (
+                      <button className="btn sm" disabled={!!loadError} onClick={() => setReviewId(run.id)}>
+                        {run.status === 'pending_review' ? '审查改动' : run.status === 'merged' ? '复核清理' : '核对工作区'}
+                      </button>
                     )}
                   </div>
                 );
@@ -265,6 +270,7 @@ export function AutomationsPage() {
           )}
         </section>
 
+        {reviewId && <AutomationReview key={reviewId} id={reviewId} close={() => setReviewId(undefined)} refresh={() => void load(true)} />}
         {showNew && (
           <NewAutomationModal
             onClose={() => setShowNew(false)}
@@ -294,7 +300,10 @@ function NewAutomationModal({ onClose, onCreated }: { onClose: () => void; onCre
   const [prompt, setPrompt] = useState('请检查当前项目最新进展、待办缺口与潜在风险，输出一份简明待审查报告。');
   const [saving, setSaving] = useState(false);
 
+  const now = useNow(true, 30_000);
+  const upcoming = upcomingRuns({ kind, intervalMin, time, weekday, cron }, now);
   const save = async () => {
+    if (!upcoming.length) return;
     if (!name.trim() || !prompt.trim()) {
       toast('请填写任务名称和执行指令', 'warn');
       return;
@@ -338,7 +347,7 @@ function NewAutomationModal({ onClose, onCreated }: { onClose: () => void; onCre
           <button className="btn" onClick={onClose} disabled={saving}>
             取消
           </button>
-          <button className="btn primary" onClick={() => void save()} disabled={saving}>
+          <button className="btn primary" onClick={() => void save()} disabled={saving || !upcoming.length}>
             {saving ? <Spinner size={14} /> : <Check size={14} />} 保存
           </button>
         </>
@@ -382,7 +391,7 @@ function NewAutomationModal({ onClose, onCreated }: { onClose: () => void; onCre
         {kind === 'interval' && (
           <div className="option">
             <span className="option-label">间隔（分钟）</span>
-            <input className="input" type="number" min={5} value={intervalMin} onChange={(e) => setIntervalMin(Number(e.target.value) || 60)} />
+            <input className="input" type="number" min={1} value={intervalMin || ''} onChange={(e) => setIntervalMin(Number(e.target.value))} />
           </div>
         )}
         {(kind === 'daily' || kind === 'weekly') && (
@@ -410,6 +419,11 @@ function NewAutomationModal({ onClose, onCreated }: { onClose: () => void; onCre
           </div>
         )}
       </div>
+      <div className="option" aria-live="polite">
+        <span className="option-label">接下来三次（本机时间，应用运行时触发）</span>
+        {upcoming.length ? <div className="row review-schedule">{upcoming.map(t => <span key={t} className="chip">{new Date(t).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}</span>)}</div>
+          : <span className="danger small">没有可用的下次执行时间，请检查计划。</span>}
+      </div>
       <div className="option">
         <span className="option-label">巡检指令</span>
         <textarea className="input textarea" rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
@@ -432,7 +446,7 @@ function NewAutomationModal({ onClose, onCreated }: { onClose: () => void; onCre
             className="input mono"
             value={setupScript}
             onChange={(e) => setSetupScript(e.target.value)}
-            placeholder="留空就自动找 .agentcollab/setup.ps1（Windows）或 setup.sh"
+            placeholder="留空不执行。仅填写已信任的相对路径，例如 .agentcollab/setup.ps1"
           />
         </div>
       )}

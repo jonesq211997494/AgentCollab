@@ -154,11 +154,14 @@ describe('local Cage status', () => {
     await writeFile(path.join(cwd, 'mount-daemon.json'), '{');
     expect(await detectCageStatus({ cageDir: cwd, customAgents: [mockAgent()] })).toMatchObject({ available: true, connected: false, mountActive: false });
   });
-  it('discovers local state via an ACP script without executing it', async () => {
+  it('reads only the configured legacy data directory, never an adjacent script directory', async () => {
     vi.stubEnv('LOCALAPPDATA', cwd); vi.stubEnv('CAGE_APP_DATA_DIR', '');
     await writeFile(path.join(cwd, 'mount-daemon.json'), JSON.stringify({ connected: true, mountActive: true }));
     await writeFile(path.join(cwd, 'collab-state.json'), JSON.stringify({ projectDir: cwd, mode: 'rw', enrolled: true }));
-    expect(await detectCageStatus({ projectDir: cwd, customAgents: [mockAgent()] })).toMatchObject({ available: true, connected: true, mountActive: true, projectDir: cwd, mode: 'rw', enrolled: true });
+    const check = () => detectCageStatus({ projectDir: cwd, customAgents: [mockAgent()] });
+    expect((await check()).sourceVersion).toBeUndefined();
+    vi.stubEnv('CAGE_APP_DATA_DIR', cwd);
+    expect(await check()).toMatchObject({ available: true, connected: false, mountActive: false, projectDir: cwd, mode: 'unknown', enrolled: false, sourceVersion: 'legacy' });
   });
   it('matches native project registry and respects read-only mount state', async () => {
     const enrolledRoot = path.join(cwd, 'enrolled');
@@ -217,7 +220,7 @@ describe('local Cage status', () => {
     });
     expect(exactApp.inheritedFrom).toBeUndefined();
   });
-  it('parses quota, newer seat snapshot, localExecReady, and cageUiUrl into status and detail', async () => {
+  it('keeps the loopback UI link but rejects stale quota, merged seat and readiness', async () => {
     await writeFile(
       path.join(cwd, 'account-status.json'),
       JSON.stringify({
@@ -266,34 +269,11 @@ describe('local Cage status', () => {
     );
 
     const newerCollab = await detectCageStatus({ cageDir: cwd });
-    expect(newerCollab).toMatchObject({
-      available: true,
-      connected: true,
-      localExecReady: true,
-      cageUiUrl: 'http://127.0.0.1:18924',
-      cageUiRunning: true,
-      quota: {
-        supported: true,
-        fiveHourPercent: 27,
-        fiveHourResetsAt: '2026-12-07T20:00:00Z',
-        sevenDayPercent: 14,
-        fetchedAt: 1000,
-      },
-      seat: {
-        anyBusy: true,
-        collabBusy: false,
-        ptyClaudeBusy: true,
-        desktopRunning: false,
-        localVmActive: false,
-        holder: 'cage-pty',
-      },
-    });
-    expect(newerCollab.quota?.sevenDayResetsAt).toBeUndefined();
-    expect(newerCollab.detail).toContain('5h 27%');
-    expect(newerCollab.detail).toContain('7d 14%');
-    expect(newerCollab.detail).toContain('席位被 Cage 终端占用');
-
-    // When account-status.json has a newer timestamp, its seat snapshot wins.
+    expect(newerCollab).toMatchObject({available:true, connected:false, cageUiUrl:'http://127.0.0.1:18924'});
+    expect(newerCollab.localExecReady).toBeUndefined();
+    expect(newerCollab.seat).toBeUndefined();
+    expect(newerCollab.quota).toBeUndefined();
+    expect(newerCollab.detail).not.toContain('席位');
     await writeFile(
       path.join(cwd, 'account-status.json'),
       JSON.stringify({
@@ -314,8 +294,8 @@ describe('local Cage status', () => {
       }),
     );
     const newerAccount = await detectCageStatus({ cageDir: cwd });
-    expect(newerAccount.seat?.anyBusy).toBe(false);
-    expect(newerAccount.detail).toContain('席位空闲');
+    expect(newerAccount.seat).toBeUndefined();
+    expect(newerAccount.detail).not.toContain('席位空闲');
   });
   it('discovers acp-endpoint.json for one-click Cage-Claude add and tracks addedAgentId', async () => {
     const fakeScript = path.join(cwd, 'cage-acp.mjs');
@@ -345,17 +325,9 @@ describe('local Cage status', () => {
       checkedAt: Date.now(),
     }));
     const loggedInState = await detectCageStatus({ cageDir: cwd });
-    expect(loggedInState).toMatchObject({
-      available: true,
-      loggedIn: true,
-      accountId: 'default',
-      accountName: '默认主号',
-      accountEmail: 'user@example.com',
-      subscriptionType: 'pro',
-      sharedHistory: true,
-    });
-    expect(loggedInState.detail).toContain('默认主号');
-    expect(loggedInState.detail).toContain('PRO');
+    expect(loggedInState).toMatchObject({available:true, loggedIn:true, sourceVersion:'legacy'});
+    expect(JSON.stringify(loggedInState)).not.toMatch(/user@example|默认主号|subscriptionType|sharedHistory|activeId|accountId/);
+    expect(loggedInState.detail).toContain('已登录');
 
     await writeFile(path.join(cwd, 'account-status.json'), JSON.stringify({
       ok: true,

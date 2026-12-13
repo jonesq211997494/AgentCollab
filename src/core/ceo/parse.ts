@@ -9,7 +9,7 @@ export type CeoAction =
   | { type: 'create_team'; name: string; folder: string; goal?: string; members: string[]; lead?: string; style?: string }
   | { type: 'add_to_team'; team: string; members: string[] }
   | { type: 'remove_from_team'; team: string; member: string }
-  | { type: 'assign'; team: string; task: string; style?: string }
+  | { type: 'assign'; team: string; task: string; style?: string; itemId?: string }
   | { type: 'update_employee'; employee: string; title?: string; focus?: string; intro?: string; skills?: string[] }
   | { type: 'fire'; employee: string; reason?: string }
   | { type: 'look'; team?: string; employee?: string };
@@ -147,7 +147,8 @@ function parseAction(o: Obj): CeoAction | string {
       if (!team) return 'assign: missing "team"';
       if (!task) return 'assign: missing "task"';
       const style = line(pick(o, 'style', 'mode'), 40);
-      return { type, team, task, ...(style ? { style } : {}) };
+      const itemId = line(o.itemId, 100);
+      return { type, team, task, ...(style ? { style } : {}), ...(itemId ? { itemId } : {}) };
     }
     case 'update_employee': {
       if (!employee) return 'update_employee: missing "employee"';

@@ -23,6 +23,7 @@ const HOME = tempDir('ac-home-');
 const saved: Record<string, string | undefined> = {};
 const CLEARED = [
   'HOME',
+  'GEMINI_CLI_HOME',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_BASE_URL',
@@ -40,6 +41,7 @@ beforeAll(() => {
     delete process.env[k];
   }
   process.env.HOME = HOME;
+  process.env.GEMINI_CLI_HOME = HOME;
   resetAgentEnvCache();
 });
 afterAll(() => {
@@ -226,7 +228,9 @@ describe('密钥保存', () => {
     const raw = readFileSync(file, 'utf8');
     expect(raw).not.toContain(KEY);
     expect(raw).not.toContain('proxy.example.com');
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    // Windows 的 stat.mode 不包含用户 ACL；明文不可见和密文解密断言两端都跑。
+    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
+    else expect(statSync(file).isFile()).toBe(true);
 
     // 重新打开；Linux 上没有钥匙串时（basic）用的是同一套加密，也读得出来
     const again = new SecretStore(dir, () => xorBox('basic'));
@@ -481,7 +485,7 @@ describe('在 AgentCollab 里登录', () => {
     // 优先用显示授权码的那个；两个链接照样显示（桌面端没反应时可以在浏览器里打开）
     expect(opened).toEqual([`claude://claude.ai/oauth/authorize?${MANUAL_Q}`]);
     expect(rec.urls(loginId)).toEqual([LOCAL_URL, MANUAL_URL]);
-    expect(readFileSync(join(state, 'browser'), 'utf8')).toBe('true');
+    expect(readFileSync(join(state, 'browser'), 'utf8')).toBe(process.platform === 'win32' ? '(unset)' : 'true');
     await rec.wait(loginId, 'prompt');
     await svc.loginInput(loginId, 'good-code');
     expect(await rec.end(loginId)).toMatchObject({ ok: true, status: { loggedIn: true } });

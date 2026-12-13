@@ -555,7 +555,9 @@ describe('额度用完时换账号接着做', () => {
 // ---------------- 用假的 claude 命令走一遍：登录、额度用完、换号 ----------------
 
 /** 假的 claude 命令（每个配置目录是一个账号，见 fixtures/fake-claude.mjs） */
-const fakeClaude = () => script('claude', `#!/bin/sh\nFAKE_CLAUDE_STRICT_LOGIN=1 exec "${NODE}" "${FIXTURE}" "$@"\n`);
+const fakeClaude = () => process.platform === 'win32'
+  ? script('claude.cmd', `@echo off\r\nchcp 65001 >nul\r\nset "FAKE_CLAUDE_STRICT_LOGIN=1"\r\nset "USERPROFILE=${HOME}"\r\n"${NODE}" "${FIXTURE}" %*\r\n`)
+  : script('claude', `#!/bin/sh\nFAKE_CLAUDE_STRICT_LOGIN=1 exec "${NODE}" "${FIXTURE}" "$@"\n`);
 
 function loginEvents(svc: AppService) {
   const list: { loginId: string; event: LoginEvent }[] = [];

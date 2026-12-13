@@ -5,6 +5,9 @@ import { Activity, BriefcaseBusiness, Crown, Inbox, Search, Settings, UsersRound
 import { setCmdOpen, setSection, useStore, type Section } from '../store';
 import { useCliActiveCount } from './Cli';
 import { Logo } from './ui';
+import { useEffect, useState } from 'react';
+import { bridge } from '../api';
+import { wbListAutomationRuns } from '../workbenchApi';
 
 const ITEMS: { id: Exclude<Section, 'settings'>; label: string; title: string; Icon: LucideIcon }[] = [
   { id: 'ceo', label: 'CEO', title: 'CEO：替你管理所有员工和项目组、直接和你对接；你只管说要做什么，它安排人手，需要时招聘新员工，做完向你汇报', Icon: Crown },
@@ -37,6 +40,20 @@ export function AppRail() {
   const memoryPending = useStore((s) => s.lessons?.filter((l) => l.status === 'pending').length ?? 0);
   const runsActive = useStore((s) => s.runs.filter((r) => r.status === 'running' || r.status === 'waiting').length);
   const cliActive = useCliActiveCount();
+  const [reviewCount, setReviewCount] = useState(0);
+  useEffect(() => {
+    let seq = 0;
+    const load = async () => {
+      const request = ++seq;
+      try {
+        const runs = await wbListAutomationRuns(0);
+        if (request === seq) setReviewCount(runs.filter(r => r.status === 'pending_review').length);
+      } catch { /* 连接断开时保留最后一次计数 */ }
+    };
+    void load();
+    const off = bridge?.subscribe(msg => { if (msg.kind === 'automations') void load(); });
+    return () => { seq++; off?.(); };
+  }, []);
 
   const mark = (id: Section) => {
     if (section === id) return id === 'monitor' && failed ? <span className="rail-dot warn" title="用量监控已停止" /> : null;
@@ -50,7 +67,7 @@ export function AppRail() {
       if (ceoWaiting) return <span className="rail-dot warn" title="CEO 有提议等你批准" />;
     }
     if (id === 'inbox') {
-      const pendingTotal = groupWaitingCount + ceoPending + memoryPending;
+      const pendingTotal = groupWaitingCount + ceoPending + memoryPending + reviewCount;
       if (pendingTotal > 0)
         return (
           <span className="rail-count warn" title={`${pendingTotal} 项待我处理`}>

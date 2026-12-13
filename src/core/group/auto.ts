@@ -72,7 +72,7 @@ async function memberTurn(rt: GroupRuntime, ctx: RunContext, pid: string, ask: M
   const p = ctx.participants.find((x) => x.id === pid);
   if (!p) throw new Error(`项目组里没有这个成员：${pid}`);
   const pr = memberPrompts(rt.promptEnv(), { id: p.id, permission: p.permission }, ask, rt.seenOf(pid), ov?.card(pid));
-  const t = await ctx.ask(p, pr.delta, { title: shortTitle(ask), resume: true, fullPrompt: pr.full });
+  const t = await ctx.ask(p, pr.delta, { title: shortTitle(ask), resume: true, fixedIdentity: ask.kind === 'assign' && !!(rt.config.smartScheduling || rt.config.checkpoint), fullPrompt: pr.full });
   if (t.ok) rt.markSeen(pid, pr.upTo);
   return t;
 }
@@ -107,6 +107,7 @@ export async function runAuto(rt: GroupRuntime, ctx: RunContext, taskId: string,
       rt.seenOf(COORDINATOR_PID),
     );
     const { turn, data } = await ctx.askJson(coord, pr.delta, {
+      fixedIdentity: !!(rt.config.smartScheduling || rt.config.checkpoint),
       title: finishNow ? '收尾总结' : `安排第 ${step} 步`,
       permission: 'read',
       resume: true,
@@ -141,12 +142,15 @@ export async function runAuto(rt: GroupRuntime, ctx: RunContext, taskId: string,
       await rt.waitForReply(ctx.signal, data.question);
       continue;
     }
+    data.assignments = rt.route(data.assignments, ctx.task);
     rt.emit({ type: 'group.decision', taskId, step, action: 'assign', say: data.say, assignments: data.assignments, parallel: data.parallel });
     ov?.addLine(
       `Coordinator assigned${data.parallel ? ' (in parallel)' : ''}: ${data.assignments.map((a) => `${env.names[a.pid] ?? a.pid} → ${clip(a.instruction, 300)}`).join('; ')}`,
     );
     const from = `${coord.name} (coordinator)`;
-    const work = (a: { pid: string; instruction: string }) => memberTurn(rt, ctx, a.pid, { kind: 'assign', instruction: a.instruction, from }, ov);
+    await rt.beginBatch(step, data.assignments, data.parallel);
+    const work = (a: { pid: string; instruction: string }) => rt.recordTurn(a.pid,
+      () => memberTurn(rt, ctx, a.pid, { kind: 'assign', instruction: a.instruction, from }, ov));
     let failed = false;
     if (data.parallel) {
       const res = await mapLimit(data.assignments, ctx.maxParallel, work);
@@ -158,6 +162,7 @@ export async function runAuto(rt: GroupRuntime, ctx: RunContext, taskId: string,
       for (const a of data.assignments) failed = !(await work(a)).ok || failed;
     }
     // 成员失败了也继续：失败的情况在聊天记录里，主持下一步会看到并决定怎么办
+    await rt.endBatch();
     workSteps++;
     if (ov?.checkDue(workSteps, failed)) {
       await ov.checkpoint(`after step ${step} (${workSteps} work step(s) so far${failed ? '; a member failed in this step' : ''})`);

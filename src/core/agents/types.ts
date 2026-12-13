@@ -8,6 +8,8 @@ export interface AgentRunOptions {
   prompt: string;
   cwd: string;
   permission: PermissionLevel;
+  /** 独立评审：只评估输入材料，不使用工具、外部配置或已有会话。由 RunContext 按参与者编号设置。 */
+  independentReview?: boolean;
   model?: string;
   /** 继续之前的会话（由该 CLI 返回的 session id） */
   resumeSessionId?: string;

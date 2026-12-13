@@ -171,7 +171,7 @@ describe('ACP 目录', () => {
     writeFileSync(join(bin, 'npx'), '');
     expect(planInstall(pkg, { PATH: bin })).toMatchObject({ via: 'npx', args: ['-y', '@x/pkg@1.0.0', '--acp'], env: { A: '1' }, hint: 'npx -y @x/pkg@1.0.0 --acp' });
     const fakeBin = list.find((a) => a.id === 'fake-bin')!;
-    expect(planInstall(fakeBin, { PATH: bin }, ['linux-x86_64'])).toMatchObject({ via: 'binary', platform: 'linux-x86_64' });
+    expect(planInstall(fakeBin, { PATH: bin }, platformKeys())).toMatchObject({ via: 'binary', platform: platformKeys()[0] });
     expect(planInstall(fakeBin, { PATH: bin }, ['plan9-mips'])).toMatchObject({ unavailable: expect.stringContaining('没有适合这台电脑') });
     expect(platformKeys('darwin', 'arm64')).toEqual(['darwin-aarch64']);
     expect(platformKeys('win32', 'x64')).toEqual(['windows-x86_64']);

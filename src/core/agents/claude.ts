@@ -178,6 +178,14 @@ export const claudeSpec: CliSpec = {
   buildArgs(o, extra) {
     const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (o.model) a.push('--model', o.model);
+    if (o.independentReview) {
+      // 只读权限仍可能开放 Read、Bash 和 MCP。评审只接收 stdin，不能加载本机/项目的工具、命令和钩子。
+      return [
+        ...a, '--permission-mode', 'dontAsk', '--tools', '', '--disable-slash-commands',
+        '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+        '--setting-sources', '', '--settings', '{"disableAllHooks":true}', '--no-session-persistence',
+      ];
+    }
     if (o.resumeSessionId) a.push('--resume', o.resumeSessionId);
     const g = o.guard;
     const bash = (c: string) => [`Bash(${c})`, `Bash(${c} *)`];
