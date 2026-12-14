@@ -4,6 +4,7 @@
 import type { AgentStatus, CustomAgentDef, PermissionLevel } from '../../shared/types';
 import { PERMISSION_LABELS } from '../../shared/agents';
 import { runProcess, which } from '../process';
+import { missingRuntime } from '../windows-agents';
 import { splitArgs, tailLines, truncate } from '../util';
 import type { AgentDriver, AgentRunOptions, AgentRunResult } from './types';
 
@@ -141,6 +142,8 @@ export async function detectTemplate(def: CustomAgentDef, baseEnv: NodeJS.Proces
   const command = settingsPath?.trim() || def.command;
   const resolved = which(command, env);
   if (!resolved) return { id: def.id, installed: false, detail: `找不到命令 ${command}` };
+  const issue = process.platform === 'win32' && missingRuntime(resolved, env);
+  if (issue) return { id: def.id, installed: false, path: resolved, broken: true, missingRuntime: true, detail: issue };
   return { id: def.id, installed: true, path: resolved, loggedIn: null };
 }
 

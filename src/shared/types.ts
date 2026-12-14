@@ -67,6 +67,13 @@ export type AgentEvent =
   | { type: 'usage'; usage: Usage }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; text: string };
 
+export interface AgentLocation {
+  command: string;
+  path: string;
+  source: string;
+  issue?: string;
+}
+
 export interface AgentStatus {
   id: AgentId;
   installed: boolean;
@@ -75,8 +82,9 @@ export interface AgentStatus {
   /** true 已登录 / false 未登录 / null 无法判断 */
   loggedIn?: boolean | null;
   detail?: string;
-  /** 命令找得到，但启动或握手失败（自定义 agent） */
+  /** 命令找得到，但启动或握手失败 */
   broken?: boolean;
+  missingRuntime?: boolean;
   /** ACP agent 自己报告的名称 */
   title?: string;
   /**
@@ -265,7 +273,7 @@ export type CustomAgentInput = Omit<CustomAgentDef, 'id' | 'registry'>;
 
 export type AddAgentInput =
   /** 原生适配的三家之一（要先装好它的命令行，或者用 installAgent 一键安装） */
-  | { source: 'native'; id: NativeAgentId }
+  | { source: 'native'; id: NativeAgentId; path?: string }
   /** ACP 目录里的 agent；useLocal 时用本机已经装好的程序，不走 npx / 下载 */
   | { source: 'registry'; registryId: string; useLocal?: boolean }
   | { source: 'manual'; def: CustomAgentInput };
@@ -1494,6 +1502,8 @@ export interface MonitorState {
 
 /** 界面可用的桥接对象（Electron preload 注入为 window.collab；网页调试模式由 WebSocket 实现） */
 export interface CollabBridge {
+  /** Windows 桌面主窗口专用。自选目录通过系统对话框授权。 */
+  scanLaunchers?: (pick: boolean, command?: string) => Promise<AgentLocation[] | null>;
   /** Desktop main frame only; never register in API_METHODS. */
   recovery?: (id: string, command: RecoveryCommand) => Promise<RecoveryView | null>;
   call<K extends keyof CollabApi>(method: K, ...args: Parameters<CollabApi[K]>): ReturnType<CollabApi[K]>;

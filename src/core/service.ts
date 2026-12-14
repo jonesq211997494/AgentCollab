@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import {
   DEFAULT_BUDGET_POLICY,
   TEAM_PRESETS,
@@ -698,7 +698,7 @@ export class AppService extends EventEmitter implements CollabApi {
 
   async addAgent(input: AddAgentInput): Promise<Settings> {
     await this.init();
-    if (input?.source === 'native') return this.addNative(input.id);
+    if (input?.source === 'native') return this.addNative(input.id, input.path);
     let def: CustomAgentDef;
     if (input?.source === 'registry') def = await this.defFromRegistry(String(input.registryId ?? ''), input.useLocal === true);
     else if (input?.source === 'manual') {
@@ -765,16 +765,21 @@ export class AppService extends EventEmitter implements CollabApi {
   }
 
   /** 添加原生适配的一家（没装也可以先加上，卡片上会提示安装，或者在「高级设置」里填路径） */
-  private async addNative(id: NativeAgentId): Promise<Settings> {
+  private async addNative(id: NativeAgentId, path?: string): Promise<Settings> {
     if (!isNativeAgent(id)) throw new Error(`不认识的 agent：${String(id)}`);
     if (this.settings.nativeAgents.includes(id)) throw new Error(`${BUILTIN_AGENTS[id].name} 已经添加过了`);
-    this.settings = {
+    if (path !== undefined && (typeof path !== 'string' || !isAbsolute(path))) throw new Error('请提供可执行文件的完整路径');
+    const agent = { ...this.settings.agents[id] };
+    if (path) agent.path = path;
+    const next = {
       ...this.settings,
       nativeAgents: [...this.settings.nativeAgents, id],
-      agents: { ...this.settings.agents, [id]: this.settings.agents[id] ?? {} },
+      agents: { ...this.settings.agents, [id]: agent },
     };
-    await saveSettings(this.dataDir, this.settings);
-    return structuredClone(this.settings);
+    await saveSettings(this.dataDir, next);
+    this.settings = next;
+    if (path) this.forgetStatus(id);
+    return structuredClone(next);
   }
 
   /**
@@ -1237,7 +1242,6 @@ export class AppService extends EventEmitter implements CollabApi {
       for (const id of Object.keys(patch.agents)) {
         if (!known.has(id)) continue;
         next.agents[id] = { ...(this.settings.agents[id] ?? {}), ...patch.agents[id] };
-        this.forgetStatus(id); // 路径等变化后需要重新检测
       }
     }
     next.maxParallel = clamp(Math.round(Number(next.maxParallel) || 3), 1, 8);
@@ -1246,8 +1250,9 @@ export class AppService extends EventEmitter implements CollabApi {
     next.closeToTray = next.closeToTray === true;
     next.memory = normalizeMemorySettings({ ...this.settings.memory, ...(patch.memory ?? {}) });
     next.growth = normalizeGrowthSettings({ ...this.settings.growth, ...(patch.growth ?? {}) });
-    this.settings = next;
     await saveSettings(this.dataDir, next);
+    this.settings = next;
+    for (const id of Object.keys(patch.agents ?? {})) this.forgetStatus(id);
     return structuredClone(next);
   }
 

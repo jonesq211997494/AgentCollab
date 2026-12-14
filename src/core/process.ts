@@ -4,6 +4,7 @@ import type { ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { existsSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
+import { desktopCodex } from './windows-agents';
 
 export interface ProcOptions {
   command: string;
@@ -198,13 +199,13 @@ export function which(command: string, env: NodeJS.ProcessEnv): string | undefin
     }
   };
   if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
-    return candidates(command).find(isFile);
+    return candidates(command).find(isFile) ?? (isWin ? desktopCodex(env, command)[0] : undefined);
   }
   const pathVar = env.PATH ?? env.Path ?? '';
   for (const dir of pathVar.split(delimiter)) {
     if (!dir) continue;
-    const hit = candidates(join(dir, command)).find(isFile);
+    const hit = candidates(join(isWin ? dir.trim().replace(/^"(.*)"$/, '$1') : dir, command)).find(isFile);
     if (hit) return hit;
   }
-  return undefined;
+  return isWin ? desktopCodex(env, command)[0] : undefined;
 }

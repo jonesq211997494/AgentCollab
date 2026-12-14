@@ -5,7 +5,7 @@ import { CircleAlert, Download, ExternalLink, RefreshCw, Search, Shield } from '
 import { useEffect, useMemo, useState } from 'react';
 import { agentColor, agentInitials, BUILTIN_AGENTS } from '../../../shared/agents';
 import { formatEnvLines, joinArgs, parseEnvLines, splitArgs } from '../../../shared/args';
-import { NATIVE_AGENT_IDS, type AcpRegistryAgent, type CustomAgentDef, type CustomAgentInput, type NativeAgentId, type PermissionLevel } from '../../../shared/types';
+import { NATIVE_AGENT_IDS, type AcpRegistryAgent, type AgentLocation, type CustomAgentDef, type CustomAgentInput, type NativeAgentId, type PermissionLevel } from '../../../shared/types';
 import type { CageNodeStatus } from '../../../shared/workbench';
 import { bridge, cleanError } from '../api';
 import {
@@ -19,6 +19,7 @@ import {
   scanNatives,
   toast,
   updateAgent,
+  useNativeLauncher,
   useStore,
   type AddAgentTab,
   type InstallState,
@@ -28,6 +29,7 @@ import { AgentAvatar, Avatar, Modal, Spinner } from './ui';
 
 const TABS: { key: AddAgentTab; label: string }[] = [
   { key: 'local', label: '本机' },
+  ...(bridge?.scanLaunchers ? [{ key: 'scan' as const, label: '扫描本机' }] : []),
   { key: 'registry', label: 'ACP 目录' },
   { key: 'manual', label: '手动添加' },
 ];
@@ -36,6 +38,7 @@ const TABS: { key: AddAgentTab; label: string }[] = [
 export function AddAgentDialog() {
   const initial = useStore((s) => s.addDialog);
   const [tab, setTab] = useState<AddAgentTab>(initial ?? 'local');
+  const [launcher, setLauncher] = useState<AgentLocation>();
   const [busy, setBusy] = useState(false);
   // 一键安装可能要几分钟：装的时候也可以关掉对话框，进度在卡片上接着显示
   const installing = useStore((s) => Object.values(s.installs).some((i) => i.running));
@@ -50,8 +53,85 @@ export function AddAgentDialog() {
       </div>
       {tab === 'local' && <LocalTab setBusy={setBusy} onBrowse={() => setTab('registry')} />}
       {tab === 'registry' && <RegistryList setBusy={setBusy} />}
-      {tab === 'manual' && <AgentForm onDone={closeAddAgent} setBusy={setBusy} />}
+      {tab === 'scan' && <LauncherScan setBusy={setBusy} onManual={(item) => { setLauncher(item); setTab('manual'); }} />}
+      {tab === 'manual' && <AgentForm launcher={launcher} onDone={closeAddAgent} setBusy={setBusy} />}
     </Modal>
+  );
+}
+
+function LauncherScan({ onManual, setBusy }: { onManual: (item: AgentLocation) => void; setBusy: (busy: boolean) => void }) {
+  const [items, setItems] = useState<AgentLocation[]>([]);
+  const [command, setCommand] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState('');
+  const [error, setError] = useState('');
+  const settings = useStore((s) => s.settings);
+  const agents = useStore((s) => s.agents);
+
+  async function scan(pick: boolean) {
+    setLoading(true);
+    setError('');
+    try {
+      const result = await bridge?.scanLaunchers?.(pick, command.trim());
+      if (result) setItems(result);
+    } catch (e) {
+      setError(cleanError(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+  useEffect(() => { void scan(false); }, []);
+
+  async function apply(id: NativeAgentId, path: string) {
+    setBusy(true);
+    setSaving(path);
+    try {
+      await useNativeLauncher(id, path);
+      closeAddAgent();
+    } catch (e) {
+      setError(cleanError(e));
+    } finally {
+      setSaving('');
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <p className="muted small">扫描 PATH、常用安装目录和 Codex 桌面版。选择可信的程序后，原生 Agent 会保存路径并运行检测。</p>
+      <div className="row">
+        <input className="input" aria-label="额外命令名" placeholder="额外命令名，如 myagent" value={command} maxLength={64} onChange={(e) => setCommand(e.target.value)} />
+        <button className="btn" disabled={loading || !!saving} onClick={() => void scan(false)}>重新扫描</button>
+        <button className="btn" disabled={loading || !!saving} onClick={() => void scan(true)}>选择安装目录</button>
+      </div>
+      {error && <div className="banner error">{error}</div>}
+      {loading ? <Spinner /> : !items.length ? <p className="muted">没有找到启动程序，请选择安装目录。</p> : (
+        <div className="registry-list">
+          {items.map((item) => {
+            const id = NATIVE_AGENT_IDS.find((key) => key === item.command);
+            const active = agents?.find((a) => a.id === id && a.path?.toLowerCase() === item.path.toLowerCase());
+            const added = id && settings?.nativeAgents.includes(id);
+            return (
+              <div className="registry-item" key={item.path}>
+                <AgentAvatar agent={item.command} size={34} />
+                <div className="registry-main">
+                  <div className="registry-name">
+                    {id ? BUILTIN_AGENTS[id].name : item.command}
+                    <span className="muted small">{item.source}</span>
+                    {active?.version && <span className="chip on">{active.version}</span>}
+                  </div>
+                  <code className="registry-hint">{item.path}</code>
+                  {item.issue && <div className="warn-text small">{item.issue}</div>}
+                </div>
+                <button className="btn sm" disabled={!!saving || !!item.issue} onClick={() => id ? void apply(id, item.path) : onManual(item)}>
+                  {saving === item.path ? '检测中…' : !id ? '填入命令' : !added ? '添加并检测' : active ? '使用此路径' : '切换并检测'}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -208,7 +288,7 @@ function LocalTab({ setBusy, onBrowse }: { setBusy: (b: boolean) => void; onBrow
                       {st.path && <span className="mono muted"> · {st.path}</span>}
                     </>
                   ) : (
-                    <span className="muted">本机没有找到{st?.detail ? `（${st.detail}）` : ''}</span>
+                    <span className="muted">{st?.missingRuntime ? '缺少运行环境' : st?.broken ? '启动失败' : '本机没有找到'}{st?.detail ? `（${st.detail}）` : ''}</span>
                   )}
                 </div>
                 {c && !st?.installed && !c.added && (
@@ -558,8 +638,13 @@ const PERM_FIELDS: { key: PermissionLevel; label: string; placeholder: string }[
   { key: 'full', label: '完全自主', placeholder: '如 --yolo' },
 ];
 
-function AgentForm({ def, onDone, setBusy }: { def?: CustomAgentDef; onDone: () => void; setBusy: (b: boolean) => void }) {
-  const [f, setF] = useState<FormState>(() => toForm(def));
+function AgentForm({ def, launcher, onDone, setBusy }: { def?: CustomAgentDef; launcher?: AgentLocation; onDone: () => void; setBusy: (b: boolean) => void }) {
+  const [f, setF] = useState<FormState>(() => {
+    const form = toForm(def);
+    if (!launcher) return form;
+    const args = launcher.command === 'pi' ? ['--print', '--no-session'] : [];
+    return { ...form, name: launcher.command, kind: 'cli', commandLine: joinArgs([launcher.path, ...args]) };
+  });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [cage, setCage] = useState<CageNodeStatus>();

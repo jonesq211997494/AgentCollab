@@ -5,6 +5,8 @@
 // --toggle-float 显示 / 隐藏用量悬浮窗（程序没在运行时以后台方式启动并打开悬浮窗），可以绑到系统快捷键上。
 import { BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, net, shell, type MenuItemConstructorOptions } from 'electron';
 import { join } from 'node:path';
+import { getAgentEnv } from '../core/env';
+import { scanWindowsAgents } from '../core/windows-agents';
 import { setAgentQuotaSink } from '../core/agent-quota';
 import { claudeDesktopHost } from '../core/desktop';
 import { MonitorService, monitorOptionsFromEnv } from '../core/monitor';
@@ -275,6 +277,19 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function registerIpc(): void {
+  ipcMain.handle('collab:scanLaunchers', async ({ sender, senderFrame }, pick: boolean, command?: string) => {
+    if (process.platform !== 'win32' || !mainWindow || sender !== mainWindow.webContents ||
+        !senderFrame || senderFrame !== sender.mainFrame || senderFrame.url.split('#', 1)[0] !== rendererUrl) {
+      throw new Error('仅允许 Windows 桌面主窗口扫描');
+    }
+    let root: string | undefined;
+    if (pick) {
+      const result = await dialog.showOpenDialog(mainWindow, { title: '选择软件安装目录', properties: ['openDirectory'] });
+      if (result.canceled || !result.filePaths[0]) return null;
+      root = result.filePaths[0];
+    }
+    return scanWindowsAgents(await getAgentEnv(), root, typeof command === 'string' ? command : undefined);
+  });
   ipcMain.handle('collab:recovery', recoveryHandler(() => mainWindow, rendererUrl, (id, command) => service.recovery(id, command)));
   ipcMain.handle('collab:call', async (_e, method: string, args: unknown) => {
     if (!API_METHODS.includes(method as keyof CollabApi)) throw new Error(`未知的方法：${method}`);

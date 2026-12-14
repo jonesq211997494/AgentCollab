@@ -1,5 +1,5 @@
 import { CageObservations } from './CageObservations';
-import { CircleAlert, CircleCheck, CircleHelp, CircleX, Download, ExternalLink, Hourglass, KeyRound, Pencil, Plus, RefreshCw, Shield, Trash2, UserRound } from 'lucide-react';
+import { CircleAlert, CircleCheck, CircleHelp, CircleX, Download, ExternalLink, Hourglass, KeyRound, Pencil, Plus, RefreshCw, Search, Shield, Trash2, UserRound } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatClock } from '../../../shared/accounts';
 import { BUILTIN_AGENTS, customAgentMeta, isNativeAgent, type AgentMeta } from '../../../shared/agents';
@@ -103,6 +103,9 @@ export function AgentsPage() {
                 {addingCage ? <Spinner size={14} /> : <Shield size={14} />}
                 一键添加 Cage-Claude
               </button>
+            )}
+            {bridge?.scanLaunchers && (
+              <button className="btn" onClick={() => openAddAgent('scan')}><Search size={14} />扫描本机</button>
             )}
             <button className="btn primary" onClick={() => openAddAgent('local')}>
               <Plus size={14} />
@@ -274,7 +277,7 @@ function LoginState({ s, kind }: { s?: AgentStatus; kind?: 'acp' | 'cli' }) {
   if (!s.installed)
     return (
       <span className="state off">
-        <CircleX size={14} /> {s.broken ? '启动失败' : kind ? '找不到命令' : '未安装'}
+        <CircleX size={14} /> {s.missingRuntime ? '缺少运行环境' : s.broken ? '启动失败' : '找不到命令'}
       </span>
     );
   if (s.loggedIn === true)
@@ -381,7 +384,7 @@ function AgentCard({
       )}
       {!cage && status?.detail && <div className="agent-detail muted small">{status.detail}</div>}
 
-      {native && status && !status.installed && (
+      {native && status && !status.installed && !status.broken && (
         <div className="cmds">
           <div className="cmd">
             <span className="cmd-label">安装</span>

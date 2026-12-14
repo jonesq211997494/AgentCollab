@@ -100,7 +100,7 @@ export interface InstallState {
   error?: string;
 }
 
-export type AddAgentTab = 'local' | 'registry' | 'manual';
+export type AddAgentTab = 'local' | 'registry' | 'manual' | 'scan';
 
 /** 一次登录的过程（按 agent 记，同一个 agent 同时只有一次） */
 export interface LoginState {
@@ -874,6 +874,17 @@ export async function addNativeAgents(ids: NativeAgentId[]): Promise<void> {
     markNative(id, true);
   }
   void refreshAgents(false);
+}
+
+/** 扫描结果需用户选择后才会保存并实际运行检测。 */
+export async function useNativeLauncher(id: NativeAgentId, path: string): Promise<void> {
+  const settings = get().settings?.nativeAgents.includes(id)
+    ? await call('saveSettings', { agents: { [id]: { path } } })
+    : await call('addAgent', { source: 'native', id, path });
+  set({ settings });
+  markNative(id, true);
+  await refreshAgents(false);
+  void scanNatives(false);
 }
 
 /** 一键安装原生适配的一家（npm install -g），装好后自动添加；出错时记在 installs 里并抛出 */
