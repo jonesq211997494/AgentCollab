@@ -5,6 +5,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { execCapture, which } from './process';
+import { windowsBinDirs } from './windows-agents';
 
 let cached: NodeJS.ProcessEnv | undefined;
 
@@ -57,6 +58,10 @@ export async function getAgentEnv(): Promise<NodeJS.ProcessEnv> {
   // 不补上的话，一键安装完的 agent 会找不到
   const npm = npmGlobalDirs(env);
   if (npm) env.PATH = mergePath(env.PATH ?? env.Path, npm.bin);
+  if (process.platform === 'win32') {
+    env.PATH = mergePath(env.PATH ?? env.Path, ...windowsBinDirs(env));
+    delete env.Path;
+  }
   cached = env;
   return env;
 }

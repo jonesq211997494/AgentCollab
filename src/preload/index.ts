@@ -4,6 +4,7 @@ import type { CollabBridge, PushMessage } from '../shared/types';
 
 const bridge: CollabBridge = {
   platform: 'desktop',
+  scanLaunchers: process.platform === 'win32' ? (pick, command) => ipcRenderer.invoke('collab:scanLaunchers', pick, command) : undefined,
   call: ((method: string, ...args: unknown[]) => ipcRenderer.invoke('collab:call', method, args)) as CollabBridge['call'],
   subscribe(listener) {
     const handler = (_e: IpcRendererEvent, msg: PushMessage) => listener(msg);

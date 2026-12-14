@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { ACCOUNT_DIR_VAR, NATIVE_API_FIELDS } from '../../shared/agents';
 import type { AgentStatus } from '../../shared/types';
 import { execCapture, runProcess, which } from '../process';
+import { missingRuntime } from '../windows-agents';
 import { splitArgs, tailLines } from '../util';
 import { detectUsageLimit } from './limits';
 import type { AgentDriver, AgentRunOptions, AgentRunResult, CliSpec } from './types';
@@ -102,18 +103,21 @@ export function createCliDriver(spec: CliSpec): AgentDriver {
     async detect(env, settings): Promise<AgentStatus> {
       const command = settings.path?.trim() || spec.defaultCommand;
       const resolved = which(command, env);
-      if (!resolved) return { id: spec.id, installed: false, detail: `在 PATH 中找不到命令 ${command}` };
+      if (!resolved) return { id: spec.id, installed: false, detail: settings.path ? `找不到指定的程序 ${command}` : `在 PATH 中找不到命令 ${command}` };
       const v = await execCapture(resolved, ['--version'], { env, timeoutMs: 20_000 });
       const lines = `${v.stdout}\n${v.stderr}`
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter((s) => s && !/^warning/i.test(s));
       if (v.code !== 0) {
+        const issue = process.platform === 'win32' && missingRuntime(resolved, env);
         return {
           id: spec.id,
           installed: false,
+          broken: true,
+          missingRuntime: Boolean(issue),
           path: resolved,
-          detail: `${command} --version 运行失败：${tailLines(v.stderr || v.stdout || v.error || '', 3)}`,
+          detail: issue || `${command} --version 运行失败：${tailLines(v.stderr || v.stdout || v.error || '', 3)}`,
         };
       }
       const version = lines.find((l) => /\d+\.\d+/.test(l)) ?? lines[0];
